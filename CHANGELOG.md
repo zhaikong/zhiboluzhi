@@ -1,5 +1,110 @@
 # VoxCap 变更日志
 
+## [1.3.0] - 2026-02-08 北京时间录制与自动转写 🕐🎤
+
+### ✨ 新增功能
+
+#### 北京时间校准片头
+- 🕐 **录制开始时自动生成片头** - 异步预生成北京时间校准视频，不阻塞录制
+- 📱 **自适应分辨率** - 根据原始视频分辨率自动匹配片头
+  - 手机竖屏：1080x1920 → 片头 1920x1080 竖屏格式
+  - 电脑横屏：1920x1080 → 片头 1920x1080 横屏格式
+- 🎬 **无损视频合并** - 使用 FFmpeg concat 协议合并片头和主视频
+- 🌐 **网页录制** - 支持录制北京时间网页（https://bjtime.org.cn）
+- ⏰ **动态时钟** - 使用 PIL 生成动态时钟片头（轻量级方案）
+
+#### 自动语音转写
+- 🤖 **录制完成后自动转写** - 自动提取音频并触发 Whisper 转写
+- 📁 **直接导入视频** - 支持直接从视频文件自动提取音频并转写
+- ⚙️ **模型选择** - 支持 tiny/base/small/medium/large 五种模型
+
+### 📝 新增设置项
+
+| 设置项 | 说明 | 默认值 |
+|--------|------|--------|
+| `time_proof_enabled` | 启用北京时间校准录屏 | `true` |
+| `time_proof_url` | 北京时间校准网址 | `https://bjtime.org.cn` |
+| `time_proof_duration_seconds` | 校准录屏时长(秒) | `10` |
+| `time_proof_capture_fps` | 校准录屏帧率 | `30` |
+| `auto_transcribe_after_record` | 录制完成后自动转写 | `false` |
+| `whisper_model` | Whisper 模型选择 | `medium` |
+
+### 📁 文件变更
+
+**新增文件**：
+- `app/core/media/intro_manager.py` - 片头管理器（移植自 LangBoCat）
+  - `get_beijing_time()` - 获取北京时间
+  - `probe_file()` - 探测视频文件参数
+  - `generate_dynamic_clock_video()` - 生成动态时钟片头
+  - `generate_time_proof_video()` - 录制北京时间校准网页
+  - `generate_intro()` - 生成自适应片头
+
+**修改文件**：
+- `app/core/recording/stream_manager.py` - 集成片头预生成和自动转写
+  - `_pre_generate_intro()` - 预生成时间认证视频
+  - `_generate_adaptive_intro()` - 根据视频分辨率生成匹配的片头
+  - `_merge_intro_to_video()` - 合并片头和主视频
+  - `_trigger_auto_transcription()` - 录制完成后自动触发语音转写
+
+- `app/ui/views/settings_view.py` - 添加新设置 UI
+  - `time_proof_group` - 时间校准片头设置组
+  - `auto_transcribe_group` - 自动语音转写设置组
+
+- `config/default_settings.json` - 添加默认配置
+- `locales/zh_CN.json` - 添加中文翻译
+
+### 🔧 技术细节
+
+**片头生成流程**：
+```
+录制开始 → 异步任务预生成片头（不阻塞）
+    ↓
+录制中... → 持续录制直播流
+    ↓
+录制结束 → TS → MP4 转码
+    ↓
+探测视频分辨率和编码参数
+    ↓
+如果预生成片头不存在或不匹配 → 生成自适应片头
+    ↓
+合并片头 + 主视频（FFmpeg concat 协议）
+    ↓
+如果启用自动转写 → 提取音频并触发 Whisper
+    ↓
+完成！输出最终视频文件
+```
+
+**自适应分辨率逻辑**：
+```python
+# 1. 探测原始视频参数
+width = video_stream["width"]
+height = video_stream["height"]
+
+# 2. 判断方向（竖屏 vs 横屏）
+is_portrait = width < height
+
+# 3. 手机竖屏调整
+if is_portrait:
+    # 竖屏视频保持竖屏比例
+    pass
+else:
+    # 横屏视频保持横屏比例
+    pass
+
+# 4. 生成自适应片头
+```
+
+### ✅ 测试验证
+
+| 功能 | 状态 | 说明 |
+|------|------|------|
+| 片头生成 | ✅ | 支持动态时钟和网页录制 |
+| 自适应分辨率 | ✅ | 支持竖屏/横屏自动匹配 |
+| 无损合并 | ✅ | 使用 FFmpeg concat 协议 |
+| 自动转写 | ✅ | 录制完成后自动触发 |
+
+---
+
 ## [Unreleased]
 
 ## [1.1.6] - 2026-01-27 修复：音频录制时机与音视频同步

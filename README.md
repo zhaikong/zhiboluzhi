@@ -493,6 +493,32 @@ Whisper 模型文件存储位置：
 
 ## 更新日志
 
+### v1.3.0 (2026-02-08) - 北京时间录制与自动转写 🕐🎤
+
+**✨ 新增功能**：
+- 🕐 **北京时间校准片头** - 录制开始时自动生成北京时间校准视频
+- 📱 **自适应分辨率** - 根据原始视频分辨率自动匹配片头（手机竖屏/电脑横屏）
+- 🎬 **无损视频合并** - 使用 FFmpeg concat 协议合并片头和主视频
+- 🤖 **自动语音转写** - 录制完成后自动提取音频并触发 Whisper 转写
+- ⚙️ **UI 设置优化** - 新增时间校准和自动转写设置组
+
+**📝 新增设置**：
+- `time_proof_enabled` - 启用北京时间校准录屏
+- `time_proof_url` - 北京时间校准网址（默认：https://bjtime.org.cn）
+- `time_proof_duration_seconds` - 校准录屏时长（默认：10秒）
+- `time_proof_capture_fps` - 校准录屏帧率（默认：30）
+- `auto_transcribe_after_record` - 录制完成后自动转写
+- `whisper_model` - Whisper 模型选择（默认：medium）
+
+**📁 文件变更**：
+- 新增：`app/core/media/intro_manager.py` - 片头管理器
+- 修改：`app/core/recording/stream_manager.py` - 集成片头预生成和自动转写
+- 修改：`app/ui/views/settings_view.py` - 添加新设置 UI
+- 修改：`config/default_settings.json` - 添加默认配置
+- 修改：`locales/zh_CN.json` - 添加中文翻译
+
+---
+
 ### v1.2.0 (2026-01-30) - 屏幕录制与音视频同步优化 🎥
 
 **✨ 新增功能**：

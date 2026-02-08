@@ -21,7 +21,7 @@ from ..platforms import platform_handlers
 from ..platforms.platform_handlers import StreamData
 from ..runtime.process_manager import BackgroundService
 from ...utils.power_manager import prevent_sleep, allow_sleep
-from ...media.intro_manager import IntroManager
+from ..media.intro_manager import IntroManager
 
 # DEBUG MARKER
 logger.info("DEBUG_MARKER: Code Updated Step 553")
