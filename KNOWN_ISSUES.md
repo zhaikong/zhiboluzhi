@@ -158,6 +158,42 @@ ft.Dropdown(
 
 ---
 
+### 5. Chip 组件 label 参数必须使用 Control 对象
+
+**问题描述**：
+```python
+# ❌ 错误用法
+ft.Chip(
+    label="全部",  # 不能使用纯字符串
+    selected=True,
+    on_click=lambda e: self._filter_tasks("all"),
+)
+```
+
+**错误信息**：
+```
+AttributeError: 'str' object has no attribute '_set_attr_internal'
+```
+
+**正确用法**：
+```python
+# ✅ 正确用法 - 使用 ft.Text() 包装
+ft.Chip(
+    label=ft.Text("全部"),  # 必须使用 Control 对象
+    selected=True,
+    on_click=lambda e: self._filter_tasks("all"),
+)
+```
+
+**注意事项**：
+- 当需要比较 chip.label 时，使用 `chip.label.value` 获取字符串值
+- 例如：`chip.selected = (chip.label.value == "全部")`
+
+**发生位置**：
+- `app/ui/views/downloads_view.py` line 197-228
+
+---
+
 ## Python 导入路径规范
 
 ### 相对导入层级计算

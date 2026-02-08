@@ -195,7 +195,7 @@ class DownloadsPage(PageBase):
         self.filter_chips = ft.Row(
             controls=[
                 ft.Chip(
-                    label="全部",
+                    label=ft.Text("全部"),
                     selected=True,
                     on_click=lambda e: self._filter_tasks("all"),
                     bgcolor=ft.colors.with_opacity(0.05, Win11Colors.DIVIDER),
@@ -203,7 +203,7 @@ class DownloadsPage(PageBase):
                     label_style=ft.TextStyle(size=13),
                 ),
                 ft.Chip(
-                    label="下载中",
+                    label=ft.Text("下载中"),
                     selected=False,
                     on_click=lambda e: self._filter_tasks("downloading"),
                     bgcolor=ft.colors.with_opacity(0.05, Win11Colors.DIVIDER),
@@ -211,7 +211,7 @@ class DownloadsPage(PageBase):
                     label_style=ft.TextStyle(size=13),
                 ),
                 ft.Chip(
-                    label="已完成",
+                    label=ft.Text("已完成"),
                     selected=False,
                     on_click=lambda e: self._filter_tasks("completed"),
                     bgcolor=ft.colors.with_opacity(0.05, Win11Colors.DIVIDER),
@@ -219,7 +219,7 @@ class DownloadsPage(PageBase):
                     label_style=ft.TextStyle(size=13),
                 ),
                 ft.Chip(
-                    label="失败",
+                    label=ft.Text("失败"),
                     selected=False,
                     on_click=lambda e: self._filter_tasks("failed"),
                     bgcolor=ft.colors.with_opacity(0.05, Win11Colors.DIVIDER),
@@ -585,7 +585,7 @@ class DownloadsPage(PageBase):
 
         # 更新 chip 选中状态
         for chip in self.filter_chips.controls:
-            chip.selected = (chip.label == self._get_filter_label(filter_type))
+            chip.selected = (chip.label.value == self._get_filter_label(filter_type))
 
         self.filter_chips.update()
 
