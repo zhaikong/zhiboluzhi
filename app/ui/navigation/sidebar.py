@@ -240,7 +240,8 @@ class NavigationSidebar:
         self.control_groups = [
             ControlGroup(ft.Icons.HOME_ROUNDED, self._["home"], 0, "home", ft.Icons.HOME_ROUNDED),
             ControlGroup(ft.Icons.DASHBOARD_ROUNDED, self._["recordings"], 1, "recordings", ft.Icons.DASHBOARD_ROUNDED),
-            ControlGroup(ft.Icons.SETTINGS_ROUNDED, self._["settings"], 2, "settings", ft.Icons.SETTINGS_ROUNDED),
-            ControlGroup(ft.Icons.SUBTITLES_ROUNDED, self._.get("transcripts", "语音转文字"), 3, "transcripts", ft.Icons.SUBTITLES_ROUNDED),
+            ControlGroup(ft.Icons.SUBTITLES_ROUNDED, self._.get("transcripts", "语音转文字"), 2, "transcripts", ft.Icons.SUBTITLES_ROUNDED),
+            ControlGroup(ft.Icons.DOWNLOAD_ROUNDED, self._.get("downloads", "下载管理"), 3, "downloads", ft.Icons.DOWNLOAD_ROUNDED),
+            ControlGroup(ft.Icons.SETTINGS_ROUNDED, self._["settings"], 4, "settings", ft.Icons.SETTINGS_ROUNDED),
         ]
         self.selected_control_group = self.control_groups[0]

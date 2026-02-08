@@ -10,7 +10,12 @@
       "Bash(dir:*)",
       "Bash(findstr:*)",
       "Bash(git commit:*)",
-      "Bash(git config:*)"
+      "Bash(git config:*)",
+      "Bash(git commit -m \"$\\(cat <<''EOF''\nfeat: v1.3.0 北京时间录制与自动转写功能\n\n新增功能:\n- 🕐 北京时间校准片头 - 录制开始时自动生成\n- 📱 自适应分辨率 - 支持手机竖屏/电脑横屏\n- 🎬 无损视频合并 - FFmpeg concat 协议\n- 🤖 自动语音转写 - 录制完成后自动触发\n\n文件变更:\n- CHANGELOG.md: 添加 v1.3.0 更新日志\n- README.md: 更新功能说明\n- app/core/recording/stream_manager.py: 修复导入路径\nEOF\n\\)\")",
+      "Bash(git push:*)",
+      "WebSearch",
+      "Bash(pip install:*)",
+      "Bash(pip show:*)"
     ]
   }
 }

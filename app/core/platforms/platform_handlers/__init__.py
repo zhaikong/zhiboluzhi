@@ -53,6 +53,7 @@ from .handlers import (
     YYHandler,
     ZhihuHandler,
 )
+from .video_handler import VideoHandler
 
 
 def get_platform_handler(
@@ -190,6 +191,7 @@ __all__ = [
     "TwitcastingHandler",
     "TwitchHandler",
     "VVXQHandler",
+    "VideoHandler",
     "WeiboHandler",
     "WinkTVHandler",
     "YYHandler",

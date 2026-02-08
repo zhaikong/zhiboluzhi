@@ -429,14 +429,17 @@ class RecordingsPage(PageBase):
             )
             return _card, _recording
 
+        # 先添加现有卡片
+        if existing_cards:
+            for card in existing_cards:
+                self.recording_card_area.content.controls.append(card)
+
+        # 再创建并添加新卡片
         if cards_to_create:
             results = await asyncio.gather(*[create_card_with_time_range(recording) for recording in cards_to_create])
             for card, recording in results:
                 self.recording_card_area.content.controls.append(card)
                 self.app.record_card_manager.cards_obj[recording.rec_id]["card"] = card
-            if existing_cards:
-                for card in existing_cards:
-                    self.recording_card_area.content.controls.append(card)
 
         self.loading_indicator.visible = False; self.loading_indicator.update()
         self.recording_card_area.update()

@@ -556,7 +556,7 @@ class SettingsPage(PageBase):
         )
 
         naming_group = ModernSettingsSection(
-            self._get("folder_structure", "文件夹结构"),
+            self._.get("folder_structure", "文件夹结构"),
             ft.Row(folder_switches, wrap=True),
             "选择文件夹名称组成部分"
         )
@@ -633,7 +633,44 @@ class SettingsPage(PageBase):
             "录制完成后自动提取音频并转写为文字"
         )
 
-        return ft.Column([general_group, advanced_group, naming_group, time_proof_group, auto_transcribe_group], scroll=ft.ScrollMode.HIDDEN, spacing=Spacing.MD)
+        # 短视频下载设置
+        download_dir = create_modern_textfield(
+            value=self.get_config_value("download_dir", os.path.join(os.path.expanduser("~"), "Downloads", "VoxCap")),
+            hint_text="下载目录",
+            on_change=self.on_change,
+            data="download_dir"
+        )
+
+        max_concurrent = create_modern_textfield(
+            value=str(self.get_config_value("max_concurrent_downloads", 3)),
+            hint_text="最大并发数",
+            on_change=self.on_change,
+            data="max_concurrent_downloads"
+        )
+
+        default_quality = create_modern_dropdown(
+            options=[
+                ft.dropdown.Option("best", "最佳质量"),
+                ft.dropdown.Option("1080p", "1080P"),
+                ft.dropdown.Option("720p", "720P"),
+                ft.dropdown.Option("480p", "480P"),
+            ],
+            value=self.get_config_value("default_download_quality", "best"),
+            on_change=self.on_change,
+            data="default_download_quality"
+        )
+
+        download_group = ModernSettingsSection(
+            "📥 短视频下载",
+            ft.Column([
+                ModernSettingsRow("下载目录", download_dir),
+                ModernSettingsRow("最大并发", max_concurrent),
+                ModernSettingsRow("默认质量", default_quality),
+            ], spacing=Spacing.XS),
+            "支持抖音、快手、TikTok 等平台短视频下载"
+        )
+
+        return ft.Column([general_group, advanced_group, naming_group, time_proof_group, auto_transcribe_group, download_group], scroll=ft.ScrollMode.HIDDEN, spacing=Spacing.MD)
 
     # ------------------ Push Settings ------------------
     def create_push_settings_tab(self):

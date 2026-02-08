@@ -20,6 +20,7 @@ from .ui.views.home_view import HomePage
 from .ui.views.recordings_view import RecordingsPage
 from .ui.views.settings_view import SettingsPage
 from .ui.views.transcripts_view import TranscriptsPage
+from .ui.views.downloads_view import DownloadsPage
 
 
 from .utils import utils
@@ -55,6 +56,7 @@ class App:
         self.home = HomePage(self)
 
         self.transcripts = TranscriptsPage(self)  # Initialize TranscriptsPage
+        self.downloads = DownloadsPage(self)  # Initialize DownloadsPage
         self.pages = self.initialize_pages()
         self.sidebar = NavigationSidebar(self)
         self.left_navigation_menu = LeftNavigationMenu(self)
@@ -96,6 +98,7 @@ class App:
 
             "about": self.about,
             "transcripts": self.transcripts,
+            "downloads": self.downloads,
         }
 
     async def switch_page(self, page_name):

@@ -77,5 +77,8 @@
     "audio_file_ext": "wav",
     "audio_timestamp_tolerance": 30,
     "auto_transcribe_after_record": false,
-    "whisper_model": "medium"
+    "whisper_model": "medium",
+    "download_dir": "C:/Users/13170/Desktop/直播监控/VoxCap/downloads",
+    "max_concurrent_downloads": 3,
+    "default_download_quality": "best"
 }

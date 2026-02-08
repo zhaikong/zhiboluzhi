@@ -13,3 +13,4 @@ playwright>=1.49.0
 pywin32>=308
 psutil>=7.0.0
 pyaudiowpatch>=0.2.13.14
+yt-dlp>=2024.1.1
