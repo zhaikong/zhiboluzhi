@@ -156,7 +156,6 @@ class DownloadsPage(PageBase):
             ],
             value="best",
             width=120,
-            height=48,
             border_radius=BorderRadius.MEDIUM,
             text_style=ft.TextStyle(size=13),
         )

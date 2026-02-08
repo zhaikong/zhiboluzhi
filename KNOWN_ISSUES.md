@@ -117,6 +117,47 @@ def create_modern_dropdown(
 
 ---
 
+### 4. Dropdown 组件不支持 height 参数
+
+**问题描述**：
+```python
+# ❌ 错误用法
+ft.Dropdown(
+    options=[
+        ft.dropdown.Option("best", "最佳质量"),
+        ft.dropdown.Option("1080p", "1080P"),
+    ],
+    value="best",
+    width=120,
+    height=48,  # 不支持此参数
+    border_radius=BorderRadius.MEDIUM,
+)
+```
+
+**错误信息**：
+```
+TypeError: Dropdown.__init__() got an unexpected keyword argument 'height'
+```
+
+**正确用法**：
+```python
+# ✅ 正确用法 - 移除 height 参数
+ft.Dropdown(
+    options=[
+        ft.dropdown.Option("best", "最佳质量"),
+        ft.dropdown.Option("1080p", "1080P"),
+    ],
+    value="best",
+    width=120,
+    border_radius=BorderRadius.MEDIUM,
+)
+```
+
+**发生位置**：
+- `app/ui/views/downloads_view.py` line 150-162
+
+---
+
 ## Python 导入路径规范
 
 ### 相对导入层级计算
@@ -208,11 +249,18 @@ ft.Dropdown(
     options=[...],
     value=...,
     width=...,
-    height=...,
     border_radius=...,
     expand=...,                  # ✅ 支持
     on_change=...,
     # ...更多参数
+)
+```
+
+**不支持的参数**：
+```python
+ft.Dropdown(
+    height=...,                  # ❌ 不支持
+    # ...其他不支持参数
 )
 ```
 
@@ -245,7 +293,7 @@ ft.Dropdown(
 - **文档创建日期**: 2026-02-08
 - **Flet 版本**: 0.27.6
 - **Python 版本**: 3.12
-- **最后更新**: 2026-02-08
+- **最后更新**: 2026-02-08 (添加 Dropdown height 参数限制)
 
 ---
 
