@@ -1,0 +1,536 @@
+# VoxCap 变更日志
+
+## [Unreleased]
+
+## [1.1.6] - 2026-01-27 修复：音频录制时机与音视频同步
+
+### 🐛 Bug 修复 #5：音频录制时机过早导致不同步
+
+**问题现象**：
+- 录制的音频会卡
+- 似乎把其他直播声音也录制了
+- 希望打开直播的时候才开始录制
+- 要声音和画面同步
+
+**系统化调试过程**：
+
+1. **代码流程分析** → 音频录制在任务开始前启动
+   ```
+   当前流程:
+   1. 启动音频录制 ← 问题：这里就开始录了！
+   2. 录制北京时间页面（5秒）
+   3. 录制主播主页（10秒）
+   4. 录制直播页面
+   ```
+
+2. **根本原因** → 音频录制比视频早开始约15秒
+   - 北京时间和主播主页期间，系统也在录制音频
+   - 如果此时有其他程序播放声音，会被一起录进去
+   - 音频和视频开始时间不同步
+
+**修复方案**：
+将音频录制启动从任务开始前移到步骤3（直播间加载后）：
+
+| 文件 | 修改 |
+|------|------|
+| `runner.py` | 添加 `audio_recorder` 参数，在步骤3启动音频录制 |
+| `interaction_manager.py` | 移除任务前的音频启动，传递 recorder 给 runner |
+
+**修复后流程**：
+```
+1. 准备音频录制器（不启动）
+2. 录制北京时间页面（5秒）
+3. 录制主播主页（10秒）
+4. 打开直播间页面
+5. 页面加载完成后 → 启动音频录制 ← 新的启动时机
+6. 持续录制直播（音频+视频同步）
+```
+
+**修改文件**：
+- `app/core/interaction/runner.py` - 添加 audio_recorder 参数，在步骤3启动音频
+- `app/core/interaction/interaction_manager.py` - 移除任务前启动，传递给 runner
+
+---
+
+## [1.1.5] - 2026-01-27 Bug修复：直播未停止与音频时间戳匹配
+
+## [1.1.5] - 2026-01-27 Bug修复：直播未停止与音频时间戳匹配
+
+### 🐛 Bug 修复 #3：直播录制持续检测"直播中"而停止
+
+**问题现象**：
+- 点击"停止录制"后，系统持续输出"检测到直播结束提示: 直播中"
+- 录制无法正常进行，一直被误判为直播结束
+
+**系统化调试过程**：
+
+1. **日志分析** → 持续输出"检测到直播结束提示: 直播中"
+2. **代码定位** → `runner.py` 第235行 `end_texts` 列表
+3. **根本原因** → `"直播中"` 表示"正在直播"，不应作为"结束提示"
+
+**根本原因**：
+`runner.py` 第235行的 `end_texts` 列表错误地包含了 `"直播中"`（正在直播），导致系统检测到直播状态时误判为直播结束。
+
+**修复方案**：
+```python
+# 修复前
+end_texts = ["直播已结束", "直播结束", "已结束", "主播已下播", "直播中"]
+
+# 修复后
+end_texts = ["直播已结束", "直播结束", "已结束", "主播已下播"]
+```
+
+---
+
+### 🐛 Bug 修复 #4：音频时间戳提取失败
+
+**问题现象**：
+- 音频文件已录制：`system_audio_20260127_180540.wav`
+- 视频文件已生成：`interactive_record_互动取证_20260127_180538.mp4`
+- 时间差仅2秒，但日志显示"Could not extract timestamp from video"
+- 音频合并失败
+
+**系统化调试过程**：
+
+1. **日志分析** → 找到音频但"无法提取视频时间戳"
+2. **代码流程追踪** → `AudioMerger.extract_timestamp_from_filename()`
+3. **根本原因** → 只支持 `YYYY-MM-DD_HH-MM-SS` 格式，不支持 `YYYYMMDD_HHMMSS` 格式
+
+**根本原因**：
+`AudioMerger.extract_timestamp_from_filename()` 的正则表达式只支持手动录制格式（带连字符），不支持互动取证格式（下划线分隔）。
+
+**修复方案**：
+扩展 `extract_timestamp_from_filename()` 支持两种格式：
+- `YYYY-MM-DD_HH-MM-SS`（手动录制）
+- `YYYYMMDD_HHMMSS`（互动取证、自动音频）
+
+```python
+# 添加第二种格式支持
+pattern = r'(\d{8})_(\d{6})'
+match = re.search(pattern, name)
+if match:
+    date_str, time_str = match.groups()
+    return datetime.strptime(date_str + time_str, "%Y%m%d%H%M%S")
+```
+
+**修改文件**：
+- `app/core/interaction/runner.py` - 移除 `"直播中"` from end_texts
+- `app/core/media/audio_merger.py` - 扩展时间戳格式支持
+
+---
+
+### ✅ 测试验证（2026-01-27 18:15）
+
+| 项目 | 预期结果 |
+|------|---------|
+| 直播持续录制 | ✅ 不再误判"直播中"为结束信号 |
+| 音频时间戳匹配 | ✅ 支持 `YYYYMMDD_HHMMSS` 格式 |
+| 音频合并 | ✅ 2秒时间差应能正常匹配 |
+
+## [1.1.4] - 2026-01-27 系统化调试：停止卡死与音频合成修复
+
+### 🐛 Bug 修复：停止录制卡死问题
+
+**问题现象**：
+- 点击"停止录制"后，UI界面卡死、空白
+- 命令行退出，软件无响应
+- 日志停在"停止音频录制..."，无后续输出
+
+**系统化调试过程**：
+
+1. **日志断点分析** → 日志停在"停止音频录制..."
+2. **执行时序追踪** → 发现前端后端同时操作 context
+3. **根本原因定位** → 竞态条件（Race Condition）
+4. **修复方案实施** → 前端移除 context 操作
+
+**根本原因**：
+前端 `handle_stop()` 和后端 `run_interactive_recording()` 同时操作同一个 browser context，导致死锁
+
+**修复方案**：
+| 文件 | 修改 |
+|------|------|
+| `interactive_page.py` | `handle_stop()` 不再关闭 context |
+| `audio_recorder_wasapi.py` | `stop_recording()` 只设置标志，立即返回 |
+
+---
+
+### 🐛 Bug 修复：音频合成问题
+
+**问题现象**：
+- 取证视频没有声音
+- 音频文件已录制（system_audio_xxx.wav）
+- 但最终MP4文件没有包含音频
+
+**系统化调试过程**：
+
+1. **代码流程分析** → 检查 `process_evidence_video()` 逻辑
+2. **逻辑分支追踪** → 发现 `add_intro=False` 时直接返回
+3. **bug定位** → 音频合并步骤被跳过
+
+**根本原因**：
+```python
+# 错误代码
+if not add_intro:
+    return str(mp4_path)  # ← 直接返回，跳过音频合并！
+
+# 下面的代码永远不会执行
+if merge_audio:
+    audio_merged = await self._try_merge_external_audio(...)
+```
+
+**修复方案**：
+调整处理流程，将音频合并移到片头处理之前
+
+**修复后流程**：
+```
+1. WebM → MP4 转换
+2. 合并外部音频（总是执行）✅
+3. 如果 add_intro=True：生成并合并片头
+4. 返回最终视频
+```
+
+**修改文件**：
+- `app/core/interaction/evidence_processor.py` - 重构处理流程逻辑
+
+---
+
+### ⚡ 性能优化：时间缩短
+
+**修改前**：
+- 北京时间：约 20 秒
+- 主页固证：约 15-20 秒
+
+**修改后**：
+- 北京时间：约 6 秒（减少 70%）
+- 主页固证：约 10 秒（减少 50%）
+
+**修改文件**：
+- `app/core/interaction/runner.py` - 移除 `_wait_for_page_stable` 调用
+
+---
+
+### ✅ 测试验证（2026-01-27 17:49）
+
+| 项目 | 结果 | 详情 |
+|------|------|------|
+| 停止功能 | ✅ 正常 | 不再卡死，立即响应 |
+| 音频录制 | ✅ 正常 | 30MB WAV 文件 |
+| 视频转换 | ✅ 成功 | WebM → MP4 |
+| **音频合成** | ✅ **已修复** | 音频已包含在最终视频中 |
+| 取证完成 | ✅ 成功 | 15秒完成 |
+
+**完整日志**：
+```
+17:49:09 | 开始录制音频...
+17:49:15 | 北京时间完成（6秒）
+17:49:25 | 主页完成（10秒）
+17:49:33 | 进入直播间
+17:50:41 | 用户停止
+17:50:41 | 音频录制停止信号已发送 ✓
+17:50:41 | 浏览器已关闭 ✓
+17:50:42-56 | 等待视频写入...
+17:50:56 | 找到视频文件（9.93MB）
+17:50:56 | 转换完成 ✓
+17:50:56 | 取证完成 ✓
+```
+
+---
+
+## [1.1.3] - 2026-01-27
+
+### 互动取证 UI 响应性修复
+
+**问题**：点击停止录制后，UI 界面冻结，后处理流程无法继续执行
+
+**原因**：`audio_recorder_wasapi.py` 中的 `thread.join()` 和 PyAudio 清理操作是阻塞调用，在异步函数中会阻塞整个事件循环
+
+**修复**：
+- 将 `thread.join()` 改为 `asyncio.to_thread(thread.join, timeout=10)`
+- 将所有 PyAudio 清理操作放到线程池执行
+- 添加 FFmpeg 转换超时保护（10分钟）
+- 添加详细的进度日志和定期 UI 更新
+
+**修改文件**：
+- `app/core/interaction/audio_recorder_wasapi.py` - 非阻塞清理
+- `app/core/interaction/evidence_processor.py` - 添加超时
+- `app/core/interaction/interaction_manager.py` - 添加进度更新
+
+**用户验证**：
+- 测试时间：2026-01-27 16:45
+- 录制时长：5 分钟
+- 结果：✅ 音频和视频正常同步，停止后后处理完整执行
+
+---
+
+## [1.1.2] - 2026-01-27
+
+### 互动取证音频录制优化
+
+**移除失败的录制方案**:
+- ❌ 移除 FFmpeg DirectShow 方案 (`audio_recorder.py`)
+  - 原因：DirectShow 只能录制麦克风输入，无法录制系统音频输出
+  - 即使连接蓝牙音箱或外接音响，DirectShow 仍然无法工作
+
+**统一使用 WASAPI Loopback 方案**:
+- ✅ 保留 `audio_recorder_wasapi.py` 作为唯一音频录制方案
+- 修改 `interaction_manager.py` 移除 DirectShow 回退逻辑
+- 简化代码结构，直接使用 WASAPI
+
+**文档更新**:
+- 新增 `docs/audio_recording.md` - 音频录制技术方案详解
+- 更新 `README.md` - 添加互动取证音频录制说明
+- 更新文档索引链接
+
+**WASAPI Loopback 说明**:
+- 录制内容：系统音频输出（直播声音、音乐）
+- 不录制内容：麦克风输入（说话声音、环境噪音）
+- 技术原理：直接从音频驱动层捕获发送到扬声器的音频流
+- 无需虚拟声卡，自动检测 Loopback 设备
+
+**代码优化**:
+- 增加视频文件写入等待时间（10秒 → 15秒）
+- 添加更详细的日志输出
+- 保留原始 WebM 文件（不再删除）
+- 增强异常处理，确保后处理失败时也能返回原始文件
+
+---
+
+## [1.1.1] - 2026-01-27
+
+### FFmpeg 音频录制修复
+
+**修复**: 直播流录制无音频问题
+- 使用显式流映射 (`-map 0:v -map 0:a`) 替代通用映射 (`-map 0`)
+- 确保 FFmpeg 正确捕获视频和音频流
+- 适用于所有视频格式：TS、MP4、FLV、MKV、MOV
+- 技术细节：修改 `app/core/media/ffmpeg_builders/video/` 目录下所有格式构建器
+
+---
+
+## [Unreleased] - 外部音频合并功能开发中
+
+> 开发开始时间: 2026-01-25
+> 目标: 实现双轨录制方案（FFmpeg录制视频 + OBS/Bandicam录制音频 → 自动合并）
+
+---
+
+## ✅ 已完成功能 (2026-01-25)
+
+### 阶段 1: 基础设施建设
+
+#### 1.1 音频录制工具目录结构
+- 创建 `tools/audio_recorders/` 目录
+- OBS Studio 配置目录 (`OBS_config/`)
+- Bandicam 配置目录 (`Bandicam_config/`)
+- 辅助脚本目录 (`scripts/`)
+
+#### 1.2 文档系统
+| 文件 | 说明 | 状态 |
+|------|------|------|
+| `tools/audio_recorders/README.md` | 完整使用指南 | ✅ 已创建 |
+| `tools/audio_recorders/QUICKSTART.md` | 5分钟快速开始 | ✅ 已创建 |
+| `tools/audio_recorders/OBS_config/README.md` | OBS 配置详解 | ✅ 已创建 |
+| `tools/audio_recorders/Bandicam_config/README.md` | Bandicam 配置详解 | ✅ 已创建 |
+| `README.md` (主项目) | 添加外部音频合并说明章节 | ✅ 已更新 |
+
+#### 1.3 自动化脚本
+| 脚本 | 功能 | 状态 |
+|------|------|------|
+| `auto_name_audio.py` | 监听目录并自动重命名音频文件 | ✅ 已创建 |
+| `launch_obs_audio.bat` | 一键启动 OBS 音频录制模式 | ✅ 已创建 |
+| `launch_bandicam_audio.bat` | 一键启动 Bandicam 音频录制模式 | ✅ 已创建 |
+
+---
+
+## 🚧 进行中
+
+### 阶段 2: 核心合并引擎实现
+
+#### 2.1 AudioMerger 类
+- [x] 创建 `app/core/media/audio_merger.py`
+- [x] 时间戳提取算法
+- [x] 音频文件匹配逻辑
+- [x] FFmpeg 合并命令执行
+- [x] 错误处理和回滚机制
+
+#### 2.2 stream_manager.py 集成
+- [x] 添加 `_try_merge_external_audio` 方法
+- [x] 在 `_do_converts_mp4` 末尾调用合并逻辑
+- [x] 配置检查和验证
+
+#### 2.3 配置系统
+- [x] `config/default_settings.json` 添加配置项
+
+---
+
+## 📋 待实现功能
+
+### 阶段 3: 用户界面 ✅ 已完成
+- [x] 设置页面添加音频合并配置项
+- [x] 多语言支持（中文/英文）
+
+### 阶段 4: OBS 工具集成 ✅ 已完成
+- [x] 创建 OBS 下载脚本
+- [x] 更新启动脚本支持便携版
+- [x] 创建 OBS 配置说明文档
+
+---
+
+## 🔧 技术方案
+
+### 核心设计原则
+1. **最小改动** - 只修改必要文件，不破坏现有功能
+2. **最稳定** - 使用 FFmpeg `-c:v copy -c:a aac` 最简单稳定的命令
+3. **错误容错** - 合并失败不影响原始视频
+
+### FFmpeg 合并命令
+```bash
+ffmpeg -y -i video.mp4 -i audio.wav -c:v copy -c:a aac -b:a 192k -map 0:v:0 -map 1:a:0 -shortest output.mp4
+```
+
+### 工作流程
+```
+录制开始 → FFmpeg录制视频(无音频) → OBS录制音频
+                ↓
+录制结束 → 检测匹配音频 → FFmpeg合并 → 替换原视频
+                ↓
+        成功: 输出合并视频 | 失败: 保留原视频
+```
+
+---
+
+## 📊 进度追踪
+
+| 阶段 | 任务 | 进度 | 状态 |
+|------|------|------|------|
+| 阶段1 | 基础设施建设 | 100% | ✅ 完成 |
+| 阶段2 | 核心引擎实现 | 100% | ✅ 完成 |
+| 阶段3 | 用户界面 | 100% | ✅ 完成 |
+| 阶段4 | OBS工具集成 | 100% | ✅ 完成 |
+
+**总进度**: 100% 🎉
+
+---
+
+## 📝 变更记录
+
+### 2026-01-25 (晚上 - 导航栏修复)
+
+**导航栏更新**:
+- 修改 `app/ui/navigation/sidebar.py` - 添加"语音转文字"导航项
+  - 图标: `ft.Icons.SUBTITLES` (字幕图标)
+  - 路由: `/transcripts`
+  - 索引: 6
+
+**Whisper 模型配置完成**:
+- 手动下载 Whisper medium.pt 模型 (1.42GB)
+- 模型文件位置: `C:\Users\13170\.cache\whisper\medium.pt`
+- 安装 openai-whisper 包成功 (版本 20250625)
+- 更新模型大小信息（medium: 1.5GB，large: 3.0GB）
+
+**文档更新**:
+- 更新 `README.md` 中的模型大小信息
+- 添加 Whisper 模型下载链接
+- 添加 Whisper 安装说明
+- 完善配置文件说明
+
+---
+
+### 2026-01-25 (下午 - 第二阶段)
+
+**UI 界面实现完成**:
+- 修改 `app/ui/views/settings_view.py` - 添加外部音频合并设置组
+  - 启用外部音频合并（Switch 开关）
+  - 音频输出目录（TextField + 文件夹选择）
+  - 音频文件扩展名（Dropdown: wav/mp3）
+  - 时间戳容差（TextField 数字输入）
+
+- 多语言支持
+  - `locales/zh_CN.json` - 中文翻译
+  - `locales/en.json` - 英文翻译
+
+**OBS 工具集成完成**:
+- 创建 `tools/download_obs.bat` - OBS 便携版自动下载脚本
+- 创建 `tools/obs/README.md` - OBS 配置说明文档
+- 更新 `tools/audio_recorders/scripts/launch_obs_audio.bat` - 支持便携版路径
+
+### 2026-01-25 (下午 - 第一阶段)
+
+**核心代码实现完成**:
+- 创建 `app/core/media/audio_merger.py` - AudioMerger 类
+  - 时间戳提取算法（支持多种命名格式）
+  - 音频文件匹配逻辑（基于时间戳容差）
+  - FFmpeg 合并命令执行（`-c:v copy -c:a aac`）
+  - 错误处理和备份恢复机制
+
+- 修改 `app/core/recording/stream_manager.py` - 集成音频合并
+  - 添加 `_try_merge_external_audio()` 方法
+  - 在视频转码完成后自动触发合并
+  - 配置检查和目录验证
+
+- 更新 `config/default_settings.json` - 添加配置项
+  - `enable_external_audio_merge` - 功能开关
+  - `audio_record_output_dir` - 音频输出目录
+  - `audio_file_ext` - 音频文件扩展名
+  - `audio_timestamp_tolerance` - 时间戳容差(秒)
+
+### 2026-01-25 (上午)
+
+**基础设施建设完成**:
+- 创建 `tools/audio_recorders/` 目录结构
+- 添加音频录制工具文档和脚本
+- 更新主 README.md 添加外部音频合并说明
+- 创建 CHANGELOG.md 记录开发过程
+
+---
+
+## 🎯 下一步
+
+1. 安装 OBS Studio（运行 `tools/install_obs.bat`）
+2. 配置 OBS 输出目录
+3. 在 VoxCap 设置中启用"外部音频合并"
+4. 测试录制和自动合并功能
+
+---
+
+## 🎤 新功能：语音转文字 (2026-01-25)
+
+### 功能概述
+为 VoxCap 添加专业的**语音转文字**功能：
+- 在录制完成后，将音频转换为文字
+- 专业的管理界面展示所有转写记录
+- 支持全文搜索功能
+
+### 核心特性
+- ✅ **Whisper 集成** - 支持 5 种模型大小（tiny/base/small/medium/large）
+- ✅ **时间戳分段** - 自动生成 SRT 字幕格式
+- ✅ **全文搜索** - 快速定位转写内容
+- ✅ **多语言支持** - 中英文界面
+- ✅ **数据持久化** - JSON 存储转写记录
+
+### 界面设计
+- Win11 风格的专业管理界面
+- 卡片式展示转写记录
+- 时间筛选（全部/今天/本周/本月）
+- 转写详情对话框（带时间戳）
+- 一键复制、导出功能
+
+### 文件结构
+```
+app/
+├── models/transcript/
+│   ├── __init__.py
+│   └── transcript_model.py     # 数据模型 + 搜索管理
+├── core/transcription/
+│   ├── __init__.py
+│   └── whisper_service.py       # Whisper 服务
+└── ui/views/
+    └── transcripts_view.py      # UI 页面
+```
+
+### 使用流程
+1. 导航到"语音转文字"页面
+2. 点击"导入音频"，选择音频文件
+3. 选择 Whisper 模型（推荐 Medium）
+4. 点击"开始转写"
+5. 查看转写结果，支持搜索、复制

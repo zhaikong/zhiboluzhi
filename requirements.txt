@@ -1,0 +1,15 @@
+flet[desktop,cli]==0.27.6
+flet-video==0.1.1
+cryptography>=42.0.0
+deprecated>=1.2.14
+httpx>=0.28.1
+screeninfo>=0.8.1
+aiofiles>=24.1.0
+streamget>=4.0.8
+python-dotenv>=1.0.1
+pystray>=0.19.5
+plyer>=2.1.0
+playwright>=1.49.0
+pywin32>=308
+psutil>=7.0.0
+pyaudiowpatch>=0.2.13.14
