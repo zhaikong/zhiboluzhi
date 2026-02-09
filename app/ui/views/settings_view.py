@@ -842,11 +842,22 @@ class SettingsPage(PageBase):
 
     # ------------------ License Settings ------------------
     def create_license_settings_tab(self):
+        # 获取授权状态摘要
+        language = self.app.language_manager.language.get("license_page", {})
+        status_summary = self.app.license_manager.get_status_summary(language)
+
         self.license_status_text = ft.Text(
-            f"状态: {self.app.license_manager.status.value}",
+            status_summary["status_text"],
             color=Win11Colors.SUCCESS if self.app.license_manager.can_record else Win11Colors.ERROR,
-            size=13,
+            size=14,
             weight=ft.FontWeight.W_500
+        )
+
+        # 授权详情（过期时间等）
+        self.license_detail_text = ft.Text(
+            status_summary.get("detail_text", ""),
+            color=Win11Colors.TEXT_SECONDARY,
+            size=12,
         )
 
         fingerprint = self.app.license_manager.device_code
@@ -881,6 +892,27 @@ class SettingsPage(PageBase):
             )
         )
 
+        # 激活码输入框
+        self.license_code_field = create_modern_textfield(
+            value="",
+            label="激活码",
+            hint_text="粘贴激活码到这里...",
+            width=400,
+        )
+
+        # 激活按钮
+        btn_activate = ft.ElevatedButton(
+            "激活",
+            icon=ft.Icons.CHECK_ROUNDED,
+            on_click=self._on_activate_license,
+            style=ft.ButtonStyle(
+                bgcolor=Win11Colors.SUCCESS,
+                color=ft.colors.WHITE,
+                padding=ft.padding.symmetric(horizontal=20, vertical=12),
+                shape=ft.RoundedRectangleBorder(radius=BorderRadius.MEDIUM)
+            )
+        )
+
         return ft.Column([
             ModernSettingsSection(
                 "授权管理",
@@ -888,12 +920,21 @@ class SettingsPage(PageBase):
                     ft.Row([
                         ft.Icon(ft.Icons.VERIFIED, color=Win11Colors.PRIMARY),
                         ft.Container(width=Spacing.SM),
-                        self.license_status_text,
+                        ft.Column([
+                            self.license_status_text,
+                            self.license_detail_text,
+                        ], spacing=2),
                     ], spacing=Spacing.SM),
                     ft.Container(height=Spacing.MD),
                     ModernSettingsRow("设备指纹", ft.Row([self.license_device_field, copy_btn])),
                     ft.Container(height=Spacing.SM),
-                    btn_import,
+                    ModernSettingsRow("激活码", self.license_code_field),
+                    ft.Container(height=Spacing.SM),
+                    ft.Row([
+                        btn_activate,
+                        ft.Container(width=Spacing.SM),
+                        btn_import,
+                    ], spacing=Spacing.SM),
                 ], spacing=0),
                 "查看和管理软件授权状态"
             ),
@@ -909,16 +950,45 @@ class SettingsPage(PageBase):
             except Exception as ex:
                 self.app.snack_bar.show_snack_bar(f"Error reading license: {ex}")
 
+    def _update_license_status_display(self):
+        """更新授权状态显示"""
+        language = self.app.language_manager.language.get("license_page", {})
+        status_summary = self.app.license_manager.get_status_summary(language)
+
+        self.license_status_text.value = status_summary["status_text"]
+        self.license_status_text.color = Win11Colors.SUCCESS if self.app.license_manager.can_record else Win11Colors.ERROR
+
+        self.license_detail_text.value = status_summary.get("detail_text", "")
+
+        self.license_status_text.update()
+        self.license_detail_text.update()
+
     def _activate_license_blob(self, blob):
-        success, msg = self.app.license_manager.activate_license(blob)
+        success, msg = self.app.license_manager.activate(blob)
         if success:
             self.app.snack_bar.show_snack_bar("License Activated!", bgcolor=Win11Colors.SUCCESS)
             self.app.recording_enabled = True
-            self.license_status_text.value = "Status: ACTIVE"
-            self.license_status_text.color = Win11Colors.SUCCESS
-            self.license_status_text.update()
+            self._update_license_status_display()
         else:
             self.app.snack_bar.show_snack_bar(f"Activation failed: {msg}")
+
+    async def _on_activate_license(self, e):
+        """处理激活码输入"""
+        try:
+            code = self.license_code_field.value.strip()
+            if not code:
+                await self.app.snack_bar.show_snack_bar("请输入激活码")
+                return
+
+            success, reason = self.app.license_manager.activate(code)
+            if success:
+                await self.app.snack_bar.show_snack_bar("激活成功！", bgcolor=Win11Colors.SUCCESS)
+                self.app.recording_enabled = True
+                self._update_license_status_display()
+            else:
+                await self.app.snack_bar.show_snack_bar(f"激活失败: {reason}")
+        except Exception as ex:
+            await self.app.snack_bar.show_snack_bar(f"激活过程出错: {ex}")
 
     # ------------------ Security Settings (Web Only) ------------------
     def create_security_settings_tab(self):
