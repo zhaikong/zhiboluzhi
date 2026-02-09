@@ -628,9 +628,157 @@ Whisper 模型文件存储位置：
 
 ---
 
+## 授权系统说明
+
+### 设备码和激活码机制
+
+VoxCap 使用基于 Ed25519 数字签名的授权系统，确保软件只能在授权设备上使用。
+
+#### 设备码生成
+
+设备码是根据设备硬件信息生成的唯一标识符：
+
+```python
+def get_device_code() -> str:
+    system = platform.system().lower()      # 获取操作系统类型
+    fingerprint = get_device_fingerprint()  # 获取设备指纹
+    raw = f"{system}:{fingerprint}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest().upper()
+```
+
+**设备指纹来源**：
+- **Windows**: 读取注册表 `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Cryptography` 中的 `MachineGuid`
+- **macOS**: 使用 `ioreg` 获取 `IOPlatformUUID`
+- **回退方案**: 使用 MAC 地址或主机名
+
+**最终设备码**: 64 字符的十六进制 SHA256 哈希值（大写）
+
+#### 激活码生成流程
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                     授权服务器（工具）                                │
+├─────────────────────────────────────────────────────────────────────┤
+│  1. 用户提供设备码（从 VoxCap 设置页面复制）                          │
+│  2. 选择有效期（30天/90天/365天/永久）                               │
+│  3. 使用私钥签名                                                     │
+│     - payload = {                                                   │
+│         "app_id": "voxcap",                                         │
+│         "license_id": UUID,                                         │
+│         "device": "设备码（SHA256哈希）",                            │
+│         "expires_at": 过期时间戳,                                    │
+│         "features": ["recording"]                                   │
+│       }                                                             │
+│     - signature = Ed25519.sign(canonical_json(payload))             │
+│  4. Base64 编码生成激活码                                            │
+│     激活码 = Base64(JSON {payload, signature})                      │
+└─────────────────────────────────────────────────────────────────────┘
+                              ↓
+┌─────────────────────────────────────────────────────────────────────┐
+│                     VoxCap 客户端                                    │
+├─────────────────────────────────────────────────────────────────────┤
+│  1. 用户粘贴激活码                                                   │
+│  2. 解析激活码获取 payload 和 signature                              │
+│  3. 验证签名                                                         │
+│     - 使用内置公钥验证 Ed25519 签名                                  │
+│     - 检查 app_id == "voxcap"                                       │
+│     - 检查 device == 本地设备码                                      │
+│     - 检查 expires_at > 当前时间                                     │
+│  4. 验证通过 → 保存到 ~/.voxcap/license.json                         │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+#### 授权状态
+
+| 状态 | 说明 | 可以录制 |
+|------|------|---------|
+| `ACTIVE` | 激活码有效且未过期 | ✅ |
+| `TRIAL` | 试用期内（需要设置环境变量 `VOXCAP_TRIAL_DAYS`） | ✅ |
+| `EXPIRED` | 激活码已过期 | ❌ |
+| `INVALID` | 激活码无效或签名错误 | ❌ |
+| `CLOCK_TAMPER` | 系统时间被倒拨 | ❌ |
+| `NONE` | 未激活 | ❌ |
+
+#### 各状态详细说明
+
+**ACTIVE - 已激活**
+- 激活码有效且未过期
+- 所有功能正常可用
+- 显示过期日期
+
+**TRIAL - 试用模式**
+- 通过设置环境变量 `VOXCAP_TRIAL_DAYS` 启用
+- 例如：`set VOXCAP_TRIAL_DAYS=7` 启用 7 天试用期
+- 首次启动时自动开始计时
+- 试用结束后需要激活
+
+**EXPIRED - 已过期**
+- 激活码的有效期已过
+- 解决方法：联系管理员获取新的激活码
+
+**INVALID - 无效激活码**
+- 激活码签名验证失败（可能被篡改）
+- 激活码格式错误
+- 解决方法：重新复制激活码或联系管理员
+
+**CLOCK_TAMPER - 时间异常**
+- 检测到系统时间被倒拨
+- 系统容忍 24 小时时差（防止时区变更误判）
+- 解决方法：校准系统时间
+
+**NONE - 未激活**
+- 尚未输入激活码
+- 解决方法：在设置页面输入激活码
+
+#### 密钥管理
+
+**密钥对生成**：
+- 使用 Ed25519 算法生成密钥对
+- 私钥用于签发授权，公钥嵌入客户端验证
+
+**私钥加密存储**：
+- 使用 Fernet 对称加密（AES-128-CBC）
+- 密码派生使用 PBKDF2-HMAC-SHA256（100,000 次迭代）
+- 配置存储在 `~/.voxcap_license_generator.json`
+- 支持密码保护私钥访问
+
+#### 安全特性
+
+1. **Ed25519 签名**: 防止激活码被篡改
+2. **设备绑定**: 激活码只能在特定设备使用
+3. **时间验证**: 防止时间倒拨攻击（容忍 24 小时时差）
+4. **私钥加密**: 使用 Fernet + PBKDF2 保护私钥
+5. **公钥嵌入**: 客户端只包含公钥，无法伪造激活码
+
+#### 相关文件
+
+| 文件 | 作用 |
+|------|------|
+| `app/licensing/device_fingerprint.py` | 设备码生成 |
+| `app/licensing/license_manager.py` | 授权验证管理器 |
+| `tools/license_core.py` | 授权核心逻辑 |
+| `tools/key_storage.py` | 私钥加密存储 |
+| `tools/license_generator.py` | Win11 风格授权码生成器 GUI |
+
+#### 使用授权码生成工具
+
+```bash
+# 启动授权码生成器
+python tools/license_generator.py
+```
+
+功能：
+- 生成新的 Ed25519 密钥对
+- 加密存储私钥（密码保护）
+- 输入设备码生成激活码
+- 一键复制或保存激活码
+
+---
+
 ## 文档索引
 
 - [OBS 音频录制工具说明](tools/audio_recorders/README.md)
 - [音频录制技术方案](docs/audio_recording.md) - 互动取证音频录制原理
 - [互动取证操作指南](docs/interaction_recording_guide.md) - 互动取证使用说明
+- [授权系统技术文档](docs/license_system.md) - 设备码和激活码详细说明
 - [更新日志](CHANGELOG.md)
