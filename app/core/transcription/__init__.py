@@ -13,6 +13,11 @@ from .task_queue import (
     TranscriptionTaskQueue,
     get_task_queue,
 )
+from .batch_operations import (
+    BatchImportItem,
+    BatchImportManager,
+    BatchExportManager,
+)
 
 __all__ = [
     "WhisperService",
@@ -24,4 +29,7 @@ __all__ = [
     "TaskStatus",
     "TranscriptionTaskQueue",
     "get_task_queue",
+    "BatchImportItem",
+    "BatchImportManager",
+    "BatchExportManager",
 ]
