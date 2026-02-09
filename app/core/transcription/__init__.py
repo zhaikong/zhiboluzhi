@@ -7,6 +7,12 @@ from .progress_tracker import (
     ProgressTrackerManager,
     get_progress_manager,
 )
+from .task_queue import (
+    TranscriptionTask,
+    TaskStatus,
+    TranscriptionTaskQueue,
+    get_task_queue,
+)
 
 __all__ = [
     "WhisperService",
@@ -14,4 +20,8 @@ __all__ = [
     "TranscriptionProgress",
     "ProgressTrackerManager",
     "get_progress_manager",
+    "TranscriptionTask",
+    "TaskStatus",
+    "TranscriptionTaskQueue",
+    "get_task_queue",
 ]
