@@ -158,7 +158,47 @@ ft.Dropdown(
 
 ---
 
-### 5. Chip 组件 label 参数必须使用 Control 对象
+### 6. Flet 没有 LinearProgressIndicator 组件
+
+**问题描述**：
+```python
+# ❌ 错误用法
+ft.LinearProgressIndicator(
+    value=0.5,
+    bgcolor=ft.colors.with_opacity(0.1, color),
+    color=color,
+    bar_height=4,  # 不支持此参数
+)
+```
+
+**错误信息**：
+```
+AttributeError: module 'flet' has no attribute 'LinearProgressIndicator'
+```
+
+**正确用法**：
+```python
+# ✅ 正确用法 - 使用 ft.ProgressBar 替代
+ft.ProgressBar(
+    value=0.5,
+    bgcolor=ft.colors.with_opacity(0.1, color),
+    color=color,
+)
+# 注意：ProgressBar 不支持 bar_height 参数
+```
+
+**注意事项**：
+- Flet 框架没有 `LinearProgressIndicator` 组件（Flutter Material 有此组件）
+- 必须使用 `ft.ProgressBar` 替代
+- `ft.ProgressBar` 不支持 `bar_height` 参数
+- 进度值范围：0.0（无进度）到 1.0（完成）
+
+**发生位置**：
+- `app/ui/views/downloads_view.py` line ~480, ~577 (已修复)
+
+---
+
+### 7. Chip 组件 label 参数必须使用 Control 对象
 
 **问题描述**：
 ```python
@@ -324,12 +364,60 @@ ft.Dropdown(
 
 ---
 
+## 视频合成问题
+
+### 片头生成使用错误方法
+
+**问题描述**：
+当预生成片头不可用时，`_generate_adaptive_intro` 方法使用 `generate_dynamic_clock_video` 生成时钟动画，而不是录制 bjtime.org.cn 网页作为时间证明。
+
+**错误行为**：
+- 用户期望：录制 https://bjtime.org.cn 网页作为片头
+- 实际行为：只生成时钟动画片头
+
+**修复方法**：
+将 `generate_dynamic_clock_video` 替换为 `generate_webpage_recording`：
+
+```python
+# 修复前
+success = await self.intro_manager.generate_dynamic_clock_video(
+    output_path=intro_path,
+    width=width,
+    height=height,
+    duration=5,
+    frame_rate=frame_rate,
+    pix_fmt=pix_fmt
+)
+
+# 修复后
+time_proof_url = self.user_config.get("time_proof_url", "https://bjtime.org.cn")
+duration = int(self.user_config.get("time_proof_duration_seconds", 10))
+capture_fps = int(self.user_config.get("time_proof_capture_fps", 30))
+
+success = await self.intro_manager.generate_webpage_recording(
+    page_url=time_proof_url,
+    output_path=intro_path,
+    width=width,
+    height=height,
+    duration=duration,
+    capture_fps=capture_fps,
+    frame_rate=frame_rate,
+    pix_fmt=pix_fmt
+)
+```
+
+**发生位置**：
+- `app/core/recording/stream_manager.py:439-454` - `_generate_adaptive_intro` 方法
+- 修复日期：2026-02-08
+
+---
+
 ## 版本信息
 
 - **文档创建日期**: 2026-02-08
 - **Flet 版本**: 0.27.6
 - **Python 版本**: 3.12
-- **最后更新**: 2026-02-08 (添加 Dropdown height 参数限制)
+- **最后更新**: 2026-02-08 (添加视频合成问题修复记录)
 
 ---
 

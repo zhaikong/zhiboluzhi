@@ -436,12 +436,19 @@ class LiveStreamRecorder:
             output_dir = os.path.dirname(video_path)
             intro_path = os.path.join(output_dir, "temp_intro.mp4")
 
-            # 使用动态时钟方法生成片头（更轻量，不需要 Playwright）
-            success = await self.intro_manager.generate_dynamic_clock_video(
+            # 获取时间证明配置
+            time_proof_url = self.user_config.get("time_proof_url", "https://bjtime.org.cn")
+            duration = int(self.user_config.get("time_proof_duration_seconds", 10))
+            capture_fps = int(self.user_config.get("time_proof_capture_fps", 30))
+
+            # 使用网页录制方法生成片头（录制 bjtime.org.cn 网页）
+            success = await self.intro_manager.generate_webpage_recording(
+                page_url=time_proof_url,
                 output_path=intro_path,
                 width=width,
                 height=height,
-                duration=5,  # 片头5秒
+                duration=duration,
+                capture_fps=capture_fps,
                 frame_rate=frame_rate,
                 pix_fmt=pix_fmt
             )

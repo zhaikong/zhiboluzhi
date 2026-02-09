@@ -103,6 +103,52 @@ else:
 | 无损合并 | ✅ | 使用 FFmpeg concat 协议 |
 | 自动转写 | ✅ | 录制完成后自动触发 |
 
+### 🐛 Bug 修复
+
+#### 修复 #6：视频合成片头使用错误方法
+
+**问题描述**：
+当预生成片头不可用时，`_generate_adaptive_intro` 方法错误地使用 `generate_dynamic_clock_video` 生成时钟动画片头，而不是录制 bjtime.org.cn 网页作为时间证明。
+
+**用户期望**：
+- 只保留打开 https://bjtime.org.cn 和录制的直播MP4进行合成
+
+**修复方案**：
+将 `generate_dynamic_clock_video` 替换为 `generate_webpage_recording`，确保片头始终录制网页而非生成时钟动画。
+
+```python
+# 修复前
+success = await self.intro_manager.generate_dynamic_clock_video(
+    output_path=intro_path,
+    width=width,
+    height=height,
+    duration=5,
+    frame_rate=frame_rate,
+    pix_fmt=pix_fmt
+)
+
+# 修复后
+time_proof_url = self.user_config.get("time_proof_url", "https://bjtime.org.cn")
+duration = int(self.user_config.get("time_proof_duration_seconds", 10))
+capture_fps = int(self.user_config.get("time_proof_capture_fps", 30))
+
+success = await self.intro_manager.generate_webpage_recording(
+    page_url=time_proof_url,
+    output_path=intro_path,
+    width=width,
+    height=height,
+    duration=duration,
+    capture_fps=capture_fps,
+    frame_rate=frame_rate,
+    pix_fmt=pix_fmt
+)
+```
+
+**修改文件**：
+- `app/core/recording/stream_manager.py:439-454` - `_generate_adaptive_intro` 方法
+
+**修复时间**：2026-02-08
+
 ---
 
 ## [Unreleased]
