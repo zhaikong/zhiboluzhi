@@ -14,6 +14,7 @@ from typing import Callable, Optional, List, Tuple
 
 from ...models.transcript.transcript_model import Transcript, Segment, TranscriptManager
 from ...utils.logger import logger
+from .progress_tracker import WhisperProgressTracker, TranscriptionProgress
 
 
 async def extract_audio_from_video(
@@ -142,6 +143,7 @@ class WhisperService:
         self.current_task = None
         self.progress_callback: Optional[Callable] = None
         self.is_transcribing = False
+        self.progress_tracker = WhisperProgressTracker()
 
     async def check_whisper_installed(self) -> bool:
         """
@@ -270,12 +272,21 @@ class WhisperService:
 
             self.current_task = process
 
+            # 初始化进度追踪器（传入进度回调）
+            self.progress_tracker.reset(progress_callback=self.progress_callback)
             if self.progress_callback:
-                self.progress_callback("progress", 50, "正在转写...")
+                self.progress_callback("progress", 0, "开始转写...")
 
             try:
-                # 1小时超时控制 (3600秒)
-                stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=3600.0)
+                # 使用实时进度追踪（1小时超时控制）
+                final_progress = await asyncio.wait_for(
+                    self.progress_tracker.track_process(process, update_interval=0.3),
+                    timeout=3600.0
+                )
+
+                # 等待进程完全结束
+                await process.wait()
+
             except asyncio.TimeoutError:
                 process.kill()
                 await process.wait()
@@ -288,9 +299,9 @@ class WhisperService:
             self.current_task = None
 
             if process.returncode != 0:
-                logger.error(f"Transcription failed: {stderr.decode()}")
+                logger.error(f"Transcription failed with return code {process.returncode}")
                 if self.progress_callback:
-                    self.progress_callback("error", 0, f"转写失败: {stderr.decode()}")
+                    self.progress_callback("error", 0, f"转写失败（错误码：{process.returncode}）")
                 return None
 
             # Find output files
