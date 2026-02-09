@@ -781,4 +781,5 @@ python tools/license_generator.py
 - [音频录制技术方案](docs/audio_recording.md) - 互动取证音频录制原理
 - [互动取证操作指南](docs/interaction_recording_guide.md) - 互动取证使用说明
 - [授权系统技术文档](docs/license_system.md) - 设备码和激活码详细说明
+- [设置功能详细说明](docs/settings_guide.md) - 每个设置项的使用方法和实现逻辑
 - [更新日志](CHANGELOG.md)
