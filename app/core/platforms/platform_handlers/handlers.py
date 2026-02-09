@@ -90,6 +90,15 @@ class KuaishouHandler(PlatformHandler):
 
     @trace_error_decorator
     async def get_stream_info(self, live_url: str) -> StreamData:
+        # 验证快手 URL 格式
+        import re
+        if not re.match(r'https://live\.kuaishou\.com/u/\w+', live_url):
+            raise Exception(
+                f"无效的快手直播间 URL: {live_url}\n"
+                f"正确格式：https://live.kuaishou.com/u/<用户ID>\n"
+                f"快手首页（?source=*）不是有效的直播间地址"
+            )
+
         if not self.live_stream:
             self.live_stream = streamget.KwaiLiveStream(proxy_addr=self.proxy, cookies=self.cookies)
         json_data = await self.live_stream.fetch_web_stream_data(url=live_url)

@@ -32,8 +32,17 @@ class KwaiLiveStream(BaseLiveStream):
 
         try:
             json_str = re.search('<script>window.__INITIAL_STATE__=(.*?);\\(function\\(\\)\\{var s;', html_str).group(1)
-            play_list = re.findall('(\\{"liveStream".*?),"gameInfo', json_str)[0] + "}"
-            play_list = json.loads(play_list)
+            play_list_matches = re.findall('(\\{"liveStream".*?),"gameInfo', json_str)
+
+            if not play_list_matches:
+                raise Exception(
+                    f"无法获取快手直播信息，请确认：\n"
+                    f"1. URL 格式正确（应为：https://live.kuaishou.com/u/<用户ID>）\n"
+                    f"2. 主播正在直播\n"
+                    f"3. 当前 URL：{url}"
+                )
+
+            play_list = json.loads(play_list_matches[0] + "}")
         except (AttributeError, IndexError, json.JSONDecodeError) as e:
             raise Exception(f"Failed to parse JSON data from {url}. Error: {e}")
 
