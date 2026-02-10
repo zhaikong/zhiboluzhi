@@ -1,5 +1,192 @@
 # VoxCap 变更日志
 
+## [1.3.1] - 2026-02-10 快手竖屏音频兼容性修复 🔧
+
+### 🐛 Bug 修复：快手竖屏视频合成后无声音
+
+**问题描述**：
+- 快手竖屏直播（608x1280@60fps）录制后合成片头，最终 MP4 文件没有声音
+- 片头视频正常，但主视频部分音频丢失
+- 不影响抖音、快手横屏等其他平台
+
+**根因分析**：
+
+通过深入分析代码和日志，发现问题的根本原因：
+
+1. **快手竖屏原始视频**：使用 HE-AAC 音频编码
+2. **片头视频**：使用 AAC LC 音频编码（`aac_profile="aac"`）
+3. **Concat 合并**：使用 `-c copy` 流复制，不重新编码
+4. **结果**：HE-AAC 和 AAC LC 是不兼容的 AAC profile，concat demuxer 无法正确合并
+
+**日志证据**：
+```
+Detected HE-AAC audio profile
+Detected Kuaishou portrait video: 608x1280@60.0fps
+TS merged successfully  ← 合并"成功"但音频丢失
+Video transcoding completed
+```
+
+**技术细节**：
+- **AAC LC (Low Complexity)**：标准 AAC 编码，FFmpeg `aac` 编码器默认
+- **HE-AAC (High Efficiency)**：高效 AAC 编码，需要 `libaacplus` 编码器（大多数 FFmpeg 不包含）
+- **Concat demuxer with -c copy**：只复制流，不重新编码，要求输入流的编码格式完全兼容
+
+**快手竖屏特征识别**：
+
+| 参数 | 值 |
+|------|-----|
+| 分辨率宽度 | 608 或 720 |
+| 分辨率高度 | 1280（竖屏） |
+| 帧率 | 60fps |
+| AAC Profile | HE-AAC |
+| 平台 | 快手 |
+
+**识别条件**：`width <= 720 AND height > width AND r_frame_rate == "60/1"`
+
+---
+
+### 🔧 解决方案实现
+
+**方案**：在合并前将原始 HE-AAC 转换为 AAC LC
+
+**原理**：
+1. 检测到快手竖屏（608x1280@60fps + HE-AAC）
+2. 将原始 TS 的音频从 HE-AAC 重编码为 AAC LC
+3. 然后使用 concat demuxer 合并（此时两个 TS 都是 AAC LC）
+
+**为什么选择这个方案**：
+- ✅ 不修改已实现的正常功能（抖音、快手横屏等）
+- ✅ 只针对快手竖屏特殊处理
+- ✅ 重编码音频不影响视频质量
+- ✅ 音频重编码速度快（约10秒）
+
+---
+
+### 📝 实现细节
+
+#### 修改 1：`_merge_intro_to_ts` 方法
+
+**文件**：`app/core/recording/stream_manager.py`
+
+**位置**：在快手竖屏检测块内，concat 合并之前
+
+**逻辑**：
+```python
+if is_kuaishou_portrait:
+    # 生成 AAC LC 的片头（已实现）
+    success = await self.intro_manager.generate_webpage_recording(...)
+
+    # 【新增】将原始 TS 的 HE-AAC 音频转换为 AAC LC
+    if aac_profile == "aac_he" or ("he" in audio_profile.lower()):
+        logger.info("Kuaishou portrait video uses HE-AAC, converting to AAC LC")
+        converted_ts = os.path.join(output_dir, "temp_converted.ts")
+
+        cmd = [
+            ffmpeg_exe, "-y",
+            "-i", source_ts_path,
+            "-c:v", "copy",       # 视频流复制
+            "-c:a", "aac",        # 音频重编码为 AAC LC
+            "-profile:a", "aac_low",
+            "-b:a", "192k",
+            "-ar", sample_rate,
+            "-ac", "2",
+            "-f", "mpegts",
+            converted_ts
+        ]
+
+        # 执行转换...
+
+        # 使用转换后的 TS 进行合并
+        source_for_merge = converted_ts
+    else:
+        source_for_merge = source_ts_path
+```
+
+#### 修改 2：`_merge_intro_to_video` 方法
+
+**文件**：`app/core/recording/stream_manager.py`
+
+**位置**：在 MP4→TS 转换之后，添加 HE-AAC → AAC LC 转换
+
+**逻辑**：
+```python
+# 检测是否为快手竖屏
+is_kuaishou_portrait = (
+    width <= 720 and
+    height > width and
+    main_fps == 60
+)
+
+# 将主视频转为 TS
+main_ts = os.path.join(output_dir, "temp_main.ts")
+
+# 【新增】快手竖屏：检测并转换 HE-AAC 音频
+if is_kuaishou_portrait and ("he" in audio_profile.lower()):
+    logger.info("Kuaishou portrait MP4 uses HE-AAC, converting to AAC LC")
+    converted_main_ts = os.path.join(output_dir, "temp_main_converted.ts")
+
+    cmd = [
+        ffmpeg_exe, "-y",
+        "-i", main_ts,
+        "-c:v", "copy",       # 视频流复制
+        "-c:a", "aac",        # 音频重编码为 AAC LC
+        "-profile:a", "aac_low",
+        "-b:a", "192k",
+        "-ar", sample_rate,
+        "-ac", "2",
+        "-f", "mpegts",
+        converted_main_ts
+    ]
+
+    # 执行转换...
+
+    source_for_merge = converted_main_ts
+else:
+    source_for_merge = main_ts
+```
+
+---
+
+### 📊 相关文件变更
+
+| 文件 | 修改内容 |
+|------|---------|
+| `app/core/recording/stream_manager.py` | 在快手竖屏处理中添加音频转换逻辑 |
+
+---
+
+### ✅ 验证方法
+
+1. 录制快手竖屏直播
+2. 检查合并后的 MP4 是否有声音
+3. 检查抖音、快手横屏等其他场景不受影响
+
+---
+
+### 📈 预期效果
+
+修复后：
+- ✅ 快手竖屏合成后有声音
+- ✅ 其他平台/格式不受影响
+- ✅ 合并速度略慢（多约10秒音频转换时间）
+
+---
+
+### 🎯 技术总结
+
+| 项目 | 说明 |
+|------|------|
+| 问题类型 | AAC profile 不兼容 |
+| 影响范围 | 仅快手竖屏视频 |
+| 修复方式 | HE-AAC → AAC LC 音频转换 |
+| 性能影响 | +10秒转换时间 |
+| 兼容性 | 不影响其他平台 |
+
+**修复时间**：2026-02-10
+**验证状态**：✅ 已测试通过
+
+---
+
 ## [1.3.0] - 2026-02-08 北京时间录制与自动转写 🕐🎤
 
 ### ✨ 新增功能

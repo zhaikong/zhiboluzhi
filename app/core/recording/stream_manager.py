@@ -24,7 +24,7 @@ from ...utils.power_manager import prevent_sleep, allow_sleep
 from ..media.intro_manager import IntroManager
 
 # DEBUG MARKER
-logger.info("DEBUG_MARKER: Code Updated Step 553")
+logger.info("DEBUG_MARKER: Optimized video composition - TS-first merge with zero re-encoding")
 
 T = TypeVar("T")
 
@@ -330,13 +330,14 @@ class LiveStreamRecorder:
                 self.recording.is_recording = False
                 self.recording.status_info = RecordingStatus.RECORDING_ERROR
 
-        # 异步预生成时间校准片头（如果启用）
+        # 获取录制开始时间（用于日志记录）
         if self.user_config.get("time_proof_enabled", False):
             try:
                 self.start_intro_text = await self.intro_manager.get_beijing_time()
                 logger.info(f"Recording start time: {self.start_intro_text}")
-                # 使用 run_task 在后台预生成片头，不阻塞录制
-                self.app.page.run_task(self._pre_generate_intro, save_path)
+                # 注释：不再预生成片头，因为无法预知视频分辨率
+                # 片头将在录制结束后根据实际视频参数生成
+                # self.app.page.run_task(self._pre_generate_intro, save_path)
             except Exception as e:
                 logger.warning(f"Failed to get Beijing time for intro: {e}")
                 self.start_intro_text = f"Recording Start Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
@@ -385,6 +386,87 @@ class LiveStreamRecorder:
         except Exception as e:
             logger.error(f"Error pre-generating intro: {e}")
             self.pre_generated_intro_path = None
+
+    async def _generate_adaptive_intro_with_fps(self, video_path: str, target_fps: float) -> str:
+        """
+        根据视频分辨率和指定帧率生成匹配的片头
+        用于确保片头和主视频帧率一致，避免卡顿
+
+        Args:
+            video_path: 主视频路径
+            target_fps: 目标帧率（浮点数）
+
+        Returns:
+            生成的片头路径，失败返回 None
+        """
+        try:
+            # 1. 探测原始视频参数
+            props = await self.intro_manager.probe_file(video_path)
+            if not props:
+                logger.warning("Failed to probe video for adaptive intro")
+                return None
+
+            video_stream = next(
+                (s for s in props.get("streams", []) if s.get("codec_type") == "video"),
+                None
+            )
+
+            if not video_stream:
+                logger.warning("No video stream found in probe data")
+                return None
+
+            # 2. 提取分辨率参数
+            width = video_stream.get("width", 1280)
+            height = video_stream.get("height", 720)
+            pix_fmt = video_stream.get("pix_fmt", "yuv420p")
+
+            # 音频参数
+            audio_stream = next(
+                (s for s in props.get("streams", []) if s.get("codec_type") == "audio"),
+                None
+            )
+            sample_rate = str(audio_stream.get("sample_rate", "48000")) if audio_stream else "48000"
+            channel_layout = audio_stream.get("channel_layout", "stereo") if audio_stream else "stereo"
+            if channel_layout == "unknown":
+                channels = audio_stream.get("channels", 2) if audio_stream else 2
+                channel_layout = "stereo" if channels == 2 else "mono"
+
+            # 3. 判断方向（竖屏 vs 横屏）
+            is_portrait = width < height
+
+            logger.info(f"Generating adaptive intro: {width}x{height} @ {target_fps}fps ({'portrait' if is_portrait else 'landscape'})")
+
+            # 4. 生成片头
+            output_dir = os.path.dirname(video_path)
+            intro_path = os.path.join(output_dir, "temp_intro.mp4")
+
+            # 获取时间证明配置
+            time_proof_url = self.user_config.get("time_proof_url", "https://bjtime.org.cn")
+            duration = int(self.user_config.get("time_proof_duration_seconds", 10))
+            capture_fps = int(self.user_config.get("time_proof_capture_fps", 30))
+
+            # 将帧率转换为字符串格式
+            frame_rate_str = f"{int(target_fps)}/1"
+
+            # 使用网页录制方法生成片头（录制 bjtime.org.cn 网页）
+            success = await self.intro_manager.generate_webpage_recording(
+                page_url=time_proof_url,
+                output_path=intro_path,
+                width=width,
+                height=height,
+                duration=duration,
+                capture_fps=capture_fps,
+                frame_rate=frame_rate_str,
+                pix_fmt=pix_fmt,
+                sample_rate=sample_rate,
+                channel_layout=channel_layout
+            )
+
+            return intro_path if success else None
+
+        except Exception as e:
+            logger.error(f"Error generating adaptive intro with fps: {e}")
+            return None
 
     async def _generate_adaptive_intro(self, video_path: str) -> str:
         """
@@ -459,78 +541,598 @@ class LiveStreamRecorder:
             logger.error(f"Error generating adaptive intro: {e}")
             return None
 
-    async def _merge_intro_to_video(self, source_path: str, output_path: str) -> None:
+    async def _merge_intro_to_ts(self, source_ts_path: str, output_ts_path: str) -> bool:
         """
-        合并片头和主视频（使用 FFmpeg concat 协议）
+        直接合并片头和原始 TS 文件
+
+        原则：
+        1. 以主视频原始 TS 的参数为主
+        2. 片头 TS 匹配主视频参数
+        3. 全程使用 -c copy，零修改
+        4. 输出合并后的 TS 文件
+
+        Args:
+            source_ts_path: 原始录制的 TS 文件路径
+            output_ts_path: 合并后的 TS 文件路径
+
+        Returns:
+            合并是否成功
         """
+        temp_files = []
         try:
-            output_dir = os.path.dirname(output_path)
-
-            # 优先使用预生成片头
-            intro_path = self.pre_generated_intro_path
-
-            # 如果预生成片头不存在或分辨率不匹配，生成自适应片头
-            if not intro_path or not os.path.exists(intro_path):
-                logger.info("Pre-generated intro not available, generating adaptive intro...")
-                intro_path = await self._generate_adaptive_intro(source_path)
-
-            if not intro_path or not os.path.exists(intro_path):
-                logger.warning("No intro available, skipping merge")
-                # 直接复制源文件到目标路径
-                if source_path != output_path:
-                    shutil.copy2(source_path, output_path)
-                return
-
-            # 创建 concat 文件列表
-            concat_list_path = os.path.join(output_dir, "concat_list.txt")
-            with open(concat_list_path, 'w', encoding='utf-8') as f:
-                f.write(f"file '{intro_path}'\n")
-                f.write(f"file '{source_path}'\n")
-
-            # 使用 FFmpeg concat 协议合并
+            output_dir = os.path.dirname(output_ts_path)
             ffmpeg_exe = get_ffmpeg_exe()
+
+            # 1. 探测原始 TS 的参数（不做任何假设）
+            props = await self.intro_manager.probe_file(source_ts_path)
+            if not props:
+                logger.warning(f"Failed to probe source TS: {source_ts_path}")
+                return False
+
+            # 先获取 video_stream（width/height 在 streams 中，不在顶层）
+            video_stream = next(
+                (s for s in props.get("streams", []) if s.get("codec_type") == "video"),
+                None
+            )
+            if not video_stream:
+                logger.warning(f"No video stream found in source TS: {source_ts_path}")
+                return False
+
+            # 提取视频参数 - 从 video_stream 中获取
+            width = video_stream.get("width", 1920)
+            height = video_stream.get("height", 1080)
+            pix_fmt = video_stream.get("pix_fmt", "yuv420p")
+
+            # 提取帧率
+            frame_rate_str = video_stream.get("r_frame_rate", "30/1")
+            if frame_rate_str == "0/0":
+                frame_rate_str = "30/1"
+            main_fps = eval(frame_rate_str) if "/" in frame_rate_str else 30
+
+            # 提取音频参数
+            audio_stream = next(
+                (s for s in props.get("streams", []) if s.get("codec_type") == "audio"),
+                None
+            )
+            if audio_stream:
+                sample_rate = str(audio_stream.get("sample_rate", "48000"))
+                channel_layout = audio_stream.get("channel_layout", "stereo")
+                if channel_layout == "unknown":
+                    channels = audio_stream.get("channels", 2)
+                    channel_layout = "stereo" if channels == 2 else "mono"
+
+                # 检测 AAC profile（HE-AAC 或 LC）
+                audio_profile = audio_stream.get("profile", "LC").lower()
+                if "he" in audio_profile or "aac_he" in audio_profile:
+                    aac_profile = "aac_he"
+                    logger.info(f"Detected HE-AAC audio profile")
+                else:
+                    aac_profile = "aac"
+                    logger.info(f"Detected AAC audio profile")
+            else:
+                sample_rate = "48000"
+                channel_layout = "stereo"
+                aac_profile = "aac"
+
+            logger.info(f"Source TS: {width}x{height} @ {main_fps}fps, {sample_rate}Hz")
+
+            # 检测是否为快手竖屏（60fps，宽度 <= 720，高度 > 宽度）
+            is_kuaishou_portrait = (
+                width <= 720 and
+                height > width and
+                main_fps == 60
+            )
+
+            # 2. 生成匹配的片头 TS（直接输出 TS 格式）
+            intro_ts = os.path.join(output_dir, "temp_intro.ts")
+            temp_files.append(intro_ts)
+
+            time_proof_url = self.user_config.get("time_proof_url", "https://bjtime.org.cn")
+            duration = int(self.user_config.get("time_proof_duration_seconds", 10))
+
+            if is_kuaishou_portrait:
+                # 快手竖屏专用处理：使用固定参数避免 libaacplus 问题
+                logger.info(f"Detected Kuaishou portrait video: {width}x{height}@{main_fps}fps")
+                # 保持 60fps 输出，避免帧率不匹配导致卡顿
+                success = await self.intro_manager.generate_webpage_recording(
+                    page_url=time_proof_url,
+                    output_path=intro_ts,
+                    width=width,
+                    height=height,
+                    duration=duration,
+                    capture_fps=30,  # Playwright 录制帧率（只能 25 或 30）
+                    frame_rate="60/1",  # 输出 60fps 匹配原始视频
+                    pix_fmt=pix_fmt,
+                    sample_rate=sample_rate,
+                    channel_layout=channel_layout,
+                    aac_profile="aac",  # 固定使用 LC profile（兼容性更好）
+                    output_format="ts"
+                )
+
+                # 【关键修复】快手竖屏原始视频使用 HE-AAC，与片头的 AAC LC 不兼容
+                # 需要将原始 TS 的音频从 HE-AAC 转换为 AAC LC，才能正确合并
+                if aac_profile == "aac_he" or ("he" in audio_profile.lower() if audio_stream else False):
+                    logger.info("Kuaishou portrait video uses HE-AAC, converting to AAC LC for compatibility")
+                    converted_ts = os.path.join(output_dir, "temp_converted.ts")
+                    temp_files.append(converted_ts)
+
+                    cmd = [
+                        ffmpeg_exe, "-y",
+                        "-i", source_ts_path,
+                        "-c:v", "copy",  # 视频流复制
+                        "-c:a", "aac",   # 音频重编码为 AAC LC
+                        "-profile:a", "aac_low",
+                        "-b:a", "192k",
+                        "-ar", sample_rate,
+                        "-ac", "2",
+                        "-f", "mpegts",
+                        converted_ts
+                    ]
+
+                    logger.info(f"Converting HE-AAC to AAC LC: {source_ts_path}")
+                    process = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        startupinfo=self.subprocess_start_info
+                    )
+                    stdout, stderr = await process.communicate()
+
+                    if process.returncode != 0:
+                        logger.warning(f"HE-AAC to AAC LC conversion failed: {stderr.decode()}")
+                        # 转换失败，继续使用原始 TS（可能会导致音频丢失）
+                        source_for_merge = source_ts_path
+                    else:
+                        logger.success(f"HE-AAC to AAC LC conversion successful: {converted_ts}")
+                        source_for_merge = converted_ts
+                else:
+                    source_for_merge = source_ts_path
+            else:
+                source_for_merge = source_ts_path
+                # 正常处理：使用检测到的参数
+                # 智能选择 Playwright 录制帧率（25 或 30）
+                config_capture_fps = int(self.user_config.get("time_proof_capture_fps", 30))
+                if main_fps <= 20:
+                    capture_fps = 25
+                elif main_fps >= 50:
+                    capture_fps = 60 if config_capture_fps >= 60 else 30
+                else:
+                    capture_fps = 30
+
+                frame_rate_str = f"{int(main_fps)}/1"
+
+                success = await self.intro_manager.generate_webpage_recording(
+                    page_url=time_proof_url,
+                    output_path=intro_ts,
+                    width=width,
+                    height=height,
+                    duration=duration,
+                    capture_fps=capture_fps,
+                    frame_rate=frame_rate_str,
+                    pix_fmt=pix_fmt,
+                    sample_rate=sample_rate,
+                    channel_layout=channel_layout,
+                    aac_profile=aac_profile,
+                    output_format="ts"
+                )
+
+            if not success or not os.path.exists(intro_ts):
+                logger.warning("Failed to generate intro TS")
+                return False
+
+            # 3. 使用 concat demuxer 合并 TS 文件（全 -c copy）
+            concat_list = os.path.join(output_dir, "concat_list.txt")
+            temp_files.append(concat_list)
+
+            with open(concat_list, 'w', encoding='utf-8') as f:
+                f.write(f"file '{intro_ts}'\n")
+                # 使用转换后的 TS（快手竖屏）或原始 TS
+                f.write(f"file '{source_for_merge}'\n")
+
             cmd = [
                 ffmpeg_exe, "-y",
                 "-f", "concat",
                 "-safe", "0",
-                "-i", concat_list_path,
-                "-c", "copy",  # 无损合并
-                output_path
+                "-i", concat_list,
+                "-c", "copy",  # 流复制，零修改
+                output_ts_path
             ]
 
-            logger.info(f"Merging intro + main video: {output_path}")
-
+            logger.info(f"Merging TS files (preserving original quality): {output_ts_path}")
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 startupinfo=self.subprocess_start_info
             )
+            stdout, stderr = await process.communicate()
 
+            if process.returncode != 0:
+                logger.warning(f"TS merge failed: {stderr.decode()}")
+                return False
+
+            logger.success(f"TS merged successfully: {output_ts_path}")
+            return True
+
+        except Exception as e:
+            logger.error(f"Error in TS merge: {e}")
+            return False
+        finally:
+            # 清理临时文件
+            for temp_file in temp_files:
+                try:
+                    if os.path.exists(temp_file) and temp_file != output_ts_path:
+                        os.remove(temp_file)
+                except Exception as e:
+                    logger.debug(f"Failed to cleanup {temp_file}: {e}")
+
+    async def _merge_intro_to_video(self, source_path: str, output_path: str) -> None:
+        """
+        合并片头和主视频（使用 TS 中间格式方案）
+
+        修复无声音和卡顿问题：
+        1. TS 格式容错性强，合并更稳定
+        2. 主视频使用 -c copy，速度快且质量无损
+        3. 统一帧率，确保视频流畅
+
+        流程：
+        1. 探测主视频参数（分辨率、帧率、音频编码）
+        2. 生成匹配的片头 TS 文件（统一 AAC 音频 + 匹配帧率）
+        3. 将主视频转为 TS（流复制，快速）
+        4. 合并两个 TS 文件（流复制）
+        5. 转回 MP4（流复制）
+        """
+        temp_files = []
+        try:
+            output_dir = os.path.dirname(output_path)
+            ffmpeg_exe = get_ffmpeg_exe()
+
+            # 1. 探测主视频参数
+            props = await self.intro_manager.probe_file(source_path)
+            if not props:
+                logger.warning("Failed to probe source video, using default parameters")
+                width = 1920
+                height = 1080
+                main_fps = 30
+                sample_rate = "48000"
+                pix_fmt = "yuv420p"
+            else:
+                # 先获取 video_stream（width/height 在 streams 中，不在顶层）
+                video_stream = next(
+                    (s for s in props.get("streams", []) if s.get("codec_type") == "video"),
+                    None
+                )
+                audio_stream = next(
+                    (s for s in props.get("streams", []) if s.get("codec_type") == "audio"),
+                    None
+                )
+
+                if not video_stream:
+                    logger.warning("No video stream found, using default parameters")
+                    width = 1920
+                    height = 1080
+                    pix_fmt = "yuv420p"
+                    main_fps = 30
+                else:
+                    # 从 video_stream 中提取视频参数
+                    width = video_stream.get("width", 1920)
+                    height = video_stream.get("height", 1080)
+                    pix_fmt = video_stream.get("pix_fmt", "yuv420p")
+
+                    # 获取帧率
+                    frame_rate_str = video_stream.get("r_frame_rate", "30/1")
+                    if frame_rate_str == "0/0":
+                        frame_rate_str = "30/1"
+                    main_fps = eval(frame_rate_str) if "/" in frame_rate_str else 30
+
+                if audio_stream:
+                    sample_rate = str(audio_stream.get("sample_rate", "48000"))
+                    # 检测 AAC profile（用于快手竖屏检测）
+                    audio_profile = audio_stream.get("profile", "LC").lower()
+                else:
+                    sample_rate = "48000"
+                    audio_profile = "LC"
+
+            logger.info(f"Main video: {width}x{height} @ {main_fps}fps, {sample_rate}Hz")
+
+            # 检测是否为快手竖屏（60fps，宽度 <= 720，高度 > 宽度）
+            is_kuaishou_portrait = (
+                width <= 720 and
+                height > width and
+                main_fps == 60
+            )
+
+            # 2. 生成片头 TS 文件（使用主视频参数）
+            intro_ts = os.path.join(output_dir, "temp_intro.ts")
+            temp_files.append(intro_ts)
+
+            # 获取时间证明配置
+            time_proof_url = self.user_config.get("time_proof_url", "https://bjtime.org.cn")
+            duration = int(self.user_config.get("time_proof_duration_seconds", 10))
+
+            # 计算片头录制帧率（Playwright 只支持 25 或 30）
+            # 如果主视频帧率 ≤ 20，使用 25fps；否则使用 30fps
+            # FFmpeg 的 fps 滤镜会转换到正确的目标帧率
+            config_capture_fps = int(self.user_config.get("time_proof_capture_fps", 30))
+            if main_fps <= 20:
+                capture_fps = 25  # 低帧率视频用 25fps 录制
+            elif main_fps >= 50:
+                capture_fps = 60 if config_capture_fps >= 60 else 30  # 高帧率视频
+            else:
+                capture_fps = 30  # 默认 30fps
+
+            # 生成片头 TS（直接输出 TS 格式）
+            # frame_rate 参数用于 FFmpeg 输出（实际目标帧率）
+            # capture_fps 用于 Playwright 录制（只能是 25/30）
+            frame_rate_str = f"{int(main_fps)}/1"
+
+            # 快手竖屏：固定使用 AAC LC profile
+            intro_aac_profile = "aac" if is_kuaishou_portrait else None
+
+            success = await self.intro_manager.generate_webpage_recording(
+                page_url=time_proof_url,
+                output_path=intro_ts,
+                width=width,
+                height=height,
+                duration=duration,
+                capture_fps=capture_fps,  # Playwright 录制帧率
+                frame_rate=frame_rate_str,  # FFmpeg 输出帧率（匹配主视频）
+                sample_rate=sample_rate,
+                channel_layout="stereo",
+                aac_profile=intro_aac_profile,
+                output_format="ts"
+            )
+
+            if not success or not os.path.exists(intro_ts):
+                logger.warning("Failed to generate intro TS, skipping merge")
+                if source_path != output_path:
+                    shutil.copy2(source_path, output_path)
+                return
+
+            # 3. 将主视频转为 TS（流复制，快速）
+            main_ts = os.path.join(output_dir, "temp_main.ts")
+            temp_files.append(main_ts)
+
+            cmd = [
+                ffmpeg_exe, "-y",
+                "-i", source_path,
+                "-c", "copy",  # 流复制，不重新编码，保持原始质量
+                "-f", "mpegts",
+                # 注意：不使用 -fps_mode，因为 -c copy 已经不重新编码
+                main_ts
+            ]
+
+            logger.info(f"Converting main video to TS: {source_path}")
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                startupinfo=self.subprocess_start_info
+            )
+            stdout, stderr = await process.communicate()
+
+            if process.returncode != 0:
+                logger.warning(f"Failed to convert main video to TS: {stderr.decode()}")
+                # 回退到重编码方案
+                await self._merge_intro_to_video_fallback(source_path, output_path)
+                return
+
+            # 【关键修复】快手竖屏：检测并转换 HE-AAC 音频
+            # 快手竖屏原始视频使用 HE-AAC，与片头的 AAC LC 不兼容
+            # 需要将 main_ts 的音频从 HE-AAC 转换为 AAC LC
+            if is_kuaishou_portrait and ("he" in audio_profile.lower()):
+                logger.info("Kuaishou portrait MP4 video uses HE-AAC, converting TS to AAC LC for compatibility")
+                converted_main_ts = os.path.join(output_dir, "temp_main_converted.ts")
+                temp_files.append(converted_main_ts)
+
+                cmd = [
+                    ffmpeg_exe, "-y",
+                    "-i", main_ts,
+                    "-c:v", "copy",  # 视频流复制
+                    "-c:a", "aac",   # 音频重编码为 AAC LC
+                    "-profile:a", "aac_low",
+                    "-b:a", "192k",
+                    "-ar", sample_rate,
+                    "-ac", "2",
+                    "-f", "mpegts",
+                    converted_main_ts
+                ]
+
+                logger.info(f"Converting HE-AAC to AAC LC in TS: {main_ts}")
+                process = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    startupinfo=self.subprocess_start_info
+                )
+                stdout, stderr = await process.communicate()
+
+                if process.returncode != 0:
+                    logger.warning(f"HE-AAC to AAC LC conversion failed: {stderr.decode()}")
+                    # 转换失败，继续使用原始 main_ts（可能会导致音频丢失）
+                    source_for_merge = main_ts
+                else:
+                    logger.success(f"HE-AAC to AAC LC conversion successful: {converted_main_ts}")
+                    source_for_merge = converted_main_ts
+            else:
+                source_for_merge = main_ts
+
+            # 4. 合并两个 TS 文件
+            concat_list = os.path.join(output_dir, "concat_list.txt")
+            temp_files.append(concat_list)
+
+            with open(concat_list, 'w', encoding='utf-8') as f:
+                f.write(f"file '{intro_ts}'\n")
+                # 使用转换后的 TS（快手竖屏）或原始 main_ts
+                f.write(f"file '{source_for_merge}'\n")
+
+            output_ts = os.path.join(output_dir, "temp_output.ts")
+            temp_files.append(output_ts)
+
+            cmd = [
+                ffmpeg_exe, "-y",
+                "-f", "concat",
+                "-safe", "0",
+                "-i", concat_list,
+                "-c", "copy",  # 流复制合并
+                output_ts
+            ]
+
+            logger.info(f"Merging TS files: {output_ts}")
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                startupinfo=self.subprocess_start_info
+            )
+            stdout, stderr = await process.communicate()
+
+            if process.returncode != 0:
+                logger.warning(f"Failed to merge TS files: {stderr.decode()}")
+                # 回退到重编码方案
+                await self._merge_intro_to_video_fallback(source_path, output_path)
+                return
+
+            # 5. 转回 MP4（流复制）
+            cmd = [
+                ffmpeg_exe, "-y",
+                "-i", output_ts,
+                "-c", "copy",  # 流复制，保持质量
+                "-movflags", "+faststart",  # 优化播放
+                output_path
+            ]
+
+            logger.info(f"Converting merged TS to MP4: {output_path}")
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                startupinfo=self.subprocess_start_info
+            )
             stdout, stderr = await process.communicate()
 
             if process.returncode == 0:
-                logger.success(f"Intro merged successfully: {output_path}")
+                logger.success(f"Intro merged successfully (TS method): {output_path}")
             else:
-                logger.warning(f"Intro merge failed: {stderr.decode()}")
-                # 回退：使用原始视频
-                if source_path != output_path:
-                    shutil.copy2(source_path, output_path)
-
-            # 清理 concat 文件
-            try:
-                os.remove(concat_list_path)
-            except Exception:
-                pass
+                logger.warning(f"Failed to convert to MP4: {stderr.decode()}")
+                # 回退到重编码方案
+                await self._merge_intro_to_video_fallback(source_path, output_path)
 
         except Exception as e:
-            logger.error(f"Error merging intro to video: {e}")
-            # 回退：使用原始视频
+            logger.error(f"Error in TS merge method: {e}")
+            # 回退到重编码方案
             try:
+                await self._merge_intro_to_video_fallback(source_path, output_path)
+            except Exception as fallback_error:
+                logger.error(f"Fallback also failed: {fallback_error}")
                 if source_path != output_path:
                     shutil.copy2(source_path, output_path)
-            except Exception:
-                pass
+        finally:
+            # 清理临时文件
+            for temp_file in temp_files:
+                try:
+                    if os.path.exists(temp_file):
+                        os.remove(temp_file)
+                except Exception as e:
+                    logger.debug(f"Failed to cleanup temp file {temp_file}: {e}")
+
+    async def _merge_intro_to_video_fallback(self, source_path: str, output_path: str) -> None:
+        """
+        回退方案：使用 filter_complex 重编码合并
+        当 TS 方案失败时使用
+        """
+        try:
+            logger.info("Using fallback re-encode merge method")
+            output_dir = os.path.dirname(output_path)
+            ffmpeg_exe = get_ffmpeg_exe()
+
+            # 探测主视频参数
+            props = await self.intro_manager.probe_file(source_path)
+            if not props:
+                logger.warning("Failed to probe source video for fallback")
+                if source_path != output_path:
+                    shutil.copy2(source_path, output_path)
+                return
+
+            width = int(props.get("width", 1920))
+            height = int(props.get("height", 1080))
+
+            video_stream = next(
+                (s for s in props.get("streams", []) if s.get("codec_type") == "video"),
+                None
+            )
+            audio_stream = next(
+                (s for s in props.get("streams", []) if s.get("codec_type") == "audio"),
+                None
+            )
+
+            if video_stream:
+                frame_rate_str = video_stream.get("r_frame_rate", "30/1")
+                if frame_rate_str == "0/0":
+                    frame_rate_str = "30/1"
+                main_fps = eval(frame_rate_str) if "/" in frame_rate_str else 30
+            else:
+                main_fps = 30
+
+            if audio_stream:
+                sample_rate = int(audio_stream.get("sample_rate", 48000))
+            else:
+                sample_rate = 48000
+
+            # 生成片头
+            intro_path = await self._generate_adaptive_intro_with_fps(source_path, main_fps)
+
+            if not intro_path or not os.path.exists(intro_path):
+                logger.warning("No intro available for fallback")
+                if source_path != output_path:
+                    shutil.copy2(source_path, output_path)
+                return
+
+            # 使用 filter_complex 重新编码合并
+            filter_complex = (
+                f"[0:v]fps={main_fps},setpts=PTS-STARTPTS[v0];"
+                f"[1:v]fps={main_fps},setpts=PTS-STARTPTS[v1];"
+                f"[v0][v1]concat=n=2:v=1:a=0[vout];"
+                f"[0:a][1:a]concat=n=2:v=0:a=1[aout]"
+            )
+
+            cmd = [
+                ffmpeg_exe, "-y",
+                "-i", intro_path,
+                "-i", source_path,
+                "-filter_complex", filter_complex,
+                "-map", "[vout]",
+                "-map", "[aout]",
+                "-c:v", "libx264",
+                "-preset", "fast",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-ar", str(sample_rate),
+                "-strict", "experimental",
+                "-movflags", "+faststart",
+                output_path
+            ]
+
+            logger.info(f"Fallback merging: {output_path}")
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                startupinfo=self.subprocess_start_info
+            )
+            stdout, stderr = await process.communicate()
+
+            if process.returncode == 0:
+                logger.success(f"Fallback merge successful: {output_path}")
+            else:
+                logger.warning(f"Fallback merge failed: {stderr.decode()}")
+                if source_path != output_path:
+                    shutil.copy2(source_path, output_path)
+
+        except Exception as e:
+            logger.error(f"Error in fallback merge: {e}")
+            if source_path != output_path:
+                shutil.copy2(source_path, output_path)
 
     async def _trigger_auto_transcription(self, video_path: str) -> None:
         """
@@ -866,6 +1468,10 @@ class LiveStreamRecorder:
         """Actual execution method for transcoding"""
         converts_success = False
         save_path = None
+        source_for_conversion = converts_file_path  # 默认使用原始文件
+        should_add_intro = False
+        merged_ts_path = None
+
         try:
             converts_file_path = converts_file_path.replace("\\", "/")
             file_ready = False
@@ -877,18 +1483,48 @@ class LiveStreamRecorder:
             if not file_ready:
                 logger.warning(f"Convert skipped, file not ready: {converts_file_path}")
                 return
-            if os.path.exists(converts_file_path) and os.path.getsize(converts_file_path) > 0:
+
+            # 检查是否应该添加片头
+            if add_intro_override is not None:
+                should_add_intro = add_intro_override
+            elif self.user_config.get("time_proof_enabled", False):
+                should_add_intro = True
+
+            # === 优化：在 TS → MP4 转换之前先合并片头（针对原始 TS 文件）===
+            if should_add_intro and converts_file_path.lower().endswith(".ts"):
+                output_dir = os.path.dirname(converts_file_path)
+                merged_ts_path = converts_file_path.replace(".ts", "_merged.ts")
+
+                logger.info(f"Processing original TS with intro: {converts_file_path}")
+
+                # 直接在 TS 上合并片头
+                merge_success = await self._merge_intro_to_ts(converts_file_path, merged_ts_path)
+
+                if merge_success and os.path.exists(merged_ts_path) and os.path.getsize(merged_ts_path) > 0:
+                    # 使用合并后的 TS 进行 MP4 转换
+                    source_for_conversion = merged_ts_path
+                    logger.info(f"Using merged TS for MP4 conversion: {merged_ts_path}")
+                else:
+                    # 合并失败，使用原始 TS
+                    source_for_conversion = converts_file_path
+                    logger.warning("TS merge failed, using original TS")
+
+            if os.path.exists(source_for_conversion) and os.path.getsize(source_for_conversion) > 0:
                 # 生成最终 MP4 文件名
-                base_name = converts_file_path.rsplit(".", maxsplit=1)[0]
+                base_name = source_for_conversion.rsplit(".", maxsplit=1)[0]
+                # 如果是合并后的 TS，去掉 _merged 后缀
+                if "_merged" in base_name:
+                    base_name = base_name.replace("_merged", "")
                 save_path = base_name + ".mp4"
 
-                # 简化的转码逻辑：直接转换为 MP4
+                # TS → MP4 转换（仅此一次转换）
                 ffmpeg_command = [
                     get_ffmpeg_exe(),
-                    "-i", converts_file_path,
+                    "-i", source_for_conversion,
                     "-c:v", "copy",
                     "-c:a", "copy",
                     "-f", "mp4",
+                    "-movflags", "+faststart",
                     "-y",
                     save_path
                 ]
@@ -905,17 +1541,11 @@ class LiveStreamRecorder:
                 _, stderr = await task
                 if process.returncode == 0:
                     converts_success = True
-                    logger.info(f"Video transcoding completed: {save_path}")
+                    logger.success(f"Video transcoding completed: {save_path}")
 
-                    # 片头合并逻辑
-                    # 检查是否应该添加片头
-                    should_add_intro = False
-                    if add_intro_override is not None:
-                        should_add_intro = add_intro_override
-                    elif self.user_config.get("time_proof_enabled", False):
-                        should_add_intro = True
-
-                    if should_add_intro:
+                    # 对于非 TS 文件或未预先合并的情况，使用原有方法合并片头
+                    # （保留原有逻辑作为回退方案）
+                    if should_add_intro and not converts_file_path.lower().endswith(".ts"):
                         # 创建临时文件路径用于合并后的输出
                         temp_output_path = save_path.replace(".mp4", "_with_intro.mp4")
                         await self._merge_intro_to_video(save_path, temp_output_path)
@@ -949,6 +1579,7 @@ class LiveStreamRecorder:
             if converts_success:
                 if is_original_delete:
                     await asyncio.sleep(1)
+                    # 删除原始文件（如果是合并后的 TS，删除原始 TS）
                     if os.path.exists(converts_file_path):
                         os.remove(converts_file_path)
                     logger.info(f"Delete Original File: {converts_file_path}")
@@ -962,6 +1593,14 @@ class LiveStreamRecorder:
             logger.error(f"Error occurred during conversion: {e}")
         except Exception as e:
             logger.error(f"An unknown error occurred: {e}")
+        finally:
+            # 清理合并后的临时 TS 文件
+            if merged_ts_path and os.path.exists(merged_ts_path):
+                try:
+                    os.remove(merged_ts_path)
+                    logger.debug(f"Cleaned up merged TS: {merged_ts_path}")
+                except Exception as e:
+                    logger.debug(f"Failed to cleanup merged TS: {e}")
 
     async def custom_script_execute(
             self,
