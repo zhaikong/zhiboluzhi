@@ -190,6 +190,13 @@ class RecordingCardManager:
         if not config:
             return None
 
+        # Get error summary for error statuses
+        tooltip_text = config["text"]
+        if recording.status_info in RecordingCardState.ERROR_STATUSES:
+            error_summary = RecordingCardState.get_error_summary(recording)
+            if error_summary:
+                tooltip_text = error_summary
+
         return ft.Container(
             content=ft.Text(
                 config["text"],
@@ -197,6 +204,7 @@ class RecordingCardManager:
                 size=12,
                 weight=ft.FontWeight.BOLD
             ),
+            tooltip=tooltip_text,
             bgcolor=config["bgcolor"],
             border_radius=5,
             padding=5,

@@ -11,6 +11,7 @@ from typing import TypeVar
 from ...messages import desktop_notify, message_pusher
 from ...models.media.video_quality_model import VideoQuality
 from ...models.recording.recording_status_model import RecordingStatus
+from ...models.recording.recording_error_model import RecordingErrorDetail, RecordingErrorType
 from ...utils import utils
 from ...utils.logger import logger
 from ...scripts.ffmpeg_install import get_ffmpeg_exe
@@ -73,6 +74,32 @@ class LiveStreamRecorder:
 
     def _get_info(self, key: str, default: T = None) -> T:
         return self.recording_info.get(key, default) or default
+
+    def set_recording_error(self, error_detail: RecordingErrorDetail) -> None:
+        """
+        Set recording error with detailed information.
+
+        This method:
+        1. Sets the error_details property on the recording
+        2. Sets the status_info to RECORDING_ERROR
+        3. Logs the error with appropriate level
+        4. Persists the recording state
+
+        Args:
+            error_detail: The detailed error information
+        """
+        self.recording.error_details = error_detail
+        self.recording.status_info = RecordingStatus.RECORDING_ERROR
+
+        # Log the error with technical details if available
+        if error_detail.technical_details:
+            logger.error(f"Recording error [{error_detail.error_type.value}]: {error_detail.message} - {error_detail.technical_details}")
+        else:
+            logger.error(f"Recording error [{error_detail.error_type.value}]: {error_detail.message}")
+
+        # Log troubleshooting hint if available
+        if error_detail.troubleshooting_hint:
+            logger.info(f"Troubleshooting hint: {error_detail.troubleshooting_hint}")
 
     def is_use_proxy(self):
         default_proxy_platform = self.user_config.get("default_platform_with_proxy", "")
@@ -322,13 +349,21 @@ class LiveStreamRecorder:
                     self.user_config.get("custom_script_command")
                 )
             except Exception as e:
-                logger.error(f"Failed to start FFmpeg recording: {e}")
                 import traceback
-                logger.error(f"Traceback: {traceback.format_exc()}")
+                error_details = traceback.format_exc()
+                logger.error(f"Failed to start FFmpeg recording: {e}")
+                logger.error(f"Traceback: {error_details}")
+
+                # Set detailed error
+                error_detail = RecordingErrorDetail.create_ffmpeg_start_failed(
+                    command=" ".join(ffmpeg_command) if ffmpeg_command else "unknown",
+                    error_message=str(e)
+                )
+                self.set_recording_error(error_detail)
+
                 # 清理 active_recorders，避免阻塞后续的直播状态检测
                 await self.remove_active_recorder()
                 self.recording.is_recording = False
-                self.recording.status_info = RecordingStatus.RECORDING_ERROR
 
         # 获取录制开始时间（用于日志记录）
         if self.user_config.get("time_proof_enabled", False):
@@ -587,7 +622,11 @@ class LiveStreamRecorder:
             frame_rate_str = video_stream.get("r_frame_rate", "30/1")
             if frame_rate_str == "0/0":
                 frame_rate_str = "30/1"
-            main_fps = eval(frame_rate_str) if "/" in frame_rate_str else 30
+            try:
+                parts = frame_rate_str.split("/")
+                main_fps = int(parts[0]) / int(parts[1]) if len(parts) == 2 else 30
+            except (ValueError, ZeroDivisionError):
+                main_fps = 30
 
             # 提取音频参数
             audio_stream = next(
@@ -1191,7 +1230,45 @@ class LiveStreamRecorder:
                 if self.app.recording_enabled and not self.is_flv_preferred_platform:
                     self.app.page.run_task(self.app.record_manager.check_if_live, self.recording)
             else:
-                self.recording.status_info = RecordingStatus.RECORDING_ERROR
+                # === Fix: Distinguish between "Recording Error" and "Not Live" status ===
+                # When recording duration < 25 seconds, check the actual live stream status
+                # instead of directly marking it as an error.
+                # This fixes the issue where Douyin horizontal streams show "RECORDING_ERROR"
+                # when the streamer is not actually live.
+
+                # Try to recheck the live stream status
+                try:
+                    stream_info = await self.fetch_stream()
+
+                    if stream_info and stream_info.is_live:
+                        # If the stream is actually live but recording failed quickly -> This is a real error
+                        error_detail = RecordingErrorDetail.create_quick_recording_failed(
+                            duration=recording_duration,
+                            url=self.live_url
+                        )
+                        self.set_recording_error(error_detail)
+                        logger.warning(
+                            f"Stream is live but recording failed quickly: "
+                            f"duration={recording_duration:.1f}s, url={self.live_url}"
+                        )
+                    else:
+                        # If stream is not live or has ended -> Return to monitoring status
+                        if self.recording.monitor_status:
+                            self.recording.status_info = RecordingStatus.MONITORING
+                            logger.info(
+                                f"Stream not live, returning to monitoring: "
+                                f"duration={recording_duration:.1f}s"
+                            )
+                        else:
+                            self.recording.status_info = RecordingStatus.STOPPED_MONITORING
+                except Exception as e:
+                    # Status check failed, maintain error status but log the exception
+                    error_detail = RecordingErrorDetail.create_unknown_error(
+                        message="重新检查直播状态失败",
+                        details=str(e)
+                    )
+                    self.set_recording_error(error_detail)
+                    logger.warning(f"Failed to recheck stream status: {e}")
 
     async def start_ffmpeg(
             self,
@@ -1281,8 +1358,15 @@ class LiveStreamRecorder:
             
             if return_code not in safe_return_code and stderr:
                 if not self.recording.is_recording:
-                    logger.error(f"FFmpeg Stderr Output: {str(stderr.decode()).splitlines()[0]}")
-                    self.recording.status_info = RecordingStatus.RECORDING_ERROR
+                    stderr_output = str(stderr.decode()).splitlines()[0] if stderr else ""
+                    logger.error(f"FFmpeg Stderr Output: {stderr_output}")
+
+                    # Set detailed error
+                    error_detail = RecordingErrorDetail.create_ffmpeg_process_error(
+                        return_code=return_code,
+                        stderr=stderr_output
+                    )
+                    self.set_recording_error(error_detail)
 
                     try:
                         self.app.record_manager.stop_recording(self.recording)
@@ -1398,6 +1482,26 @@ class LiveStreamRecorder:
                         f"save_file={save_file_path}"
                     )
 
+                    # === 新增：TS 格式的独立片头合成逻辑 ===
+                    # 当不进行 MP4 转换但保存格式为 TS 时，仍然需要合成片头
+                    should_add_intro = self.user_config.get("time_proof_enabled", False)
+
+                    if should_add_intro and save_file_path.lower().endswith(".ts"):
+                        output_dir = os.path.dirname(save_file_path)
+                        merged_ts_path = save_file_path.replace(".ts", "_merged.ts")
+
+                        logger.info(f"Adding intro to TS file (no MP4 conversion): {save_file_path}")
+
+                        # 合并片头到 TS
+                        merge_success = await self._merge_intro_to_ts(save_file_path, merged_ts_path)
+
+                        if merge_success and os.path.exists(merged_ts_path) and os.path.getsize(merged_ts_path) > 0:
+                            # 合并成功，用合并后的 TS 替换原始 TS
+                            shutil.move(merged_ts_path, save_file_path)
+                            logger.success(f"Intro added to TS file: {save_file_path}")
+                        else:
+                            logger.warning("Failed to add intro to TS file, keeping original")
+
                 if self.user_config.get("execute_custom_script") and script_command:
                     logger.info("Prepare a direct script in the background")
                     try:
@@ -1424,7 +1528,17 @@ class LiveStreamRecorder:
 
         except Exception as e:
             logger.error(f"An error occurred during the subprocess execution: {e}")
-            self.recording.status_info = RecordingStatus.RECORDING_ERROR
+
+            # Set detailed error - check if FFmpeg not installed
+            error_msg = str(e).lower()
+            if "ffmpeg" in error_msg and ("not found" in error_msg or "not installed" in error_msg or "no such file" in error_msg):
+                error_detail = RecordingErrorDetail.create_ffmpeg_not_installed()
+            else:
+                error_detail = RecordingErrorDetail.create_ffmpeg_start_failed(
+                    command=" ".join(ffmpeg_command) if ffmpeg_command else "unknown",
+                    error_message=str(e)
+                )
+            self.set_recording_error(error_detail)
 
             try:
                 self.app.record_manager.stop_recording(self.recording)
@@ -1801,7 +1915,13 @@ class LiveStreamRecorder:
 
         except Exception as e:
             logger.error(f"Error occurred during direct download: {e}")
-            self.recording.status_info = RecordingStatus.RECORDING_ERROR
+
+            # Set detailed error
+            error_detail = RecordingErrorDetail.create_direct_download_failed(
+                url=self.live_url,
+                details=str(e)
+            )
+            self.set_recording_error(error_detail)
 
             try:
                 self.app.record_manager.stop_recording(self.recording)

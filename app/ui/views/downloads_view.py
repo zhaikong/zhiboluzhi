@@ -69,7 +69,16 @@ class DownloadsPage(PageBase):
                 self._create_header(),
                 ft.Container(height=Spacing.LG),
                 self._create_url_input_area(),
-                ft.Container(height=Spacing.MD),
+                ft.Container(height=Spacing.SM),
+                ft.Container(
+                    content=ft.Text(
+                        "提示: yt-dlp 主要支持单个视频下载，直播间回放支持有限。短链接（如 v.douyin.com）可能无法解析。",
+                        size=11,
+                        color=Win11Colors.TEXT_TERTIARY,
+                    ),
+                    padding=ft.padding.symmetric(horizontal=Spacing.XL),
+                ),
+                ft.Container(height=Spacing.SM),
                 self._create_filter_area(),
                 ft.Container(height=Spacing.SM),
                 self._create_download_list_area(),
@@ -104,7 +113,7 @@ class DownloadsPage(PageBase):
                                 color=Win11Colors.TEXT_PRIMARY,
                             ),
                             ft.Text(
-                                "支持抖音、快手、TikTok 等平台短视频下载",
+                                "支持抖音、快手、TikTok 等平台短视频下载（单个视频）",
                                 size=12,
                                 color=Win11Colors.TEXT_SECONDARY,
                             ),
@@ -139,7 +148,7 @@ class DownloadsPage(PageBase):
     def _create_url_input_area(self) -> ft.Container:
         """创建 URL 输入区域"""
         self.url_input = ft.TextField(
-            hint_text="输入视频链接（支持抖音、快手、TikTok 等）",
+            hint_text="输入视频链接（支持抖音、快手、TikTok 单个视频下载）",
             expand=True,
             border_radius=BorderRadius.MEDIUM,
             height=48,
@@ -303,9 +312,9 @@ class DownloadsPage(PageBase):
 
     async def _add_download(self):
         """添加下载任务"""
-        url = self.url_input.value.strip()
+        url = self._extract_url_from_input(self.url_input.value)
         if not url:
-            await self.app.snack_bar.show_snack_bar("请输入视频链接", duration=2000)
+            await self.app.snack_bar.show_snack_bar("请输入有效的视频链接", duration=2000)
             return
 
         quality = self.quality_dropdown.value
@@ -337,13 +346,57 @@ class DownloadsPage(PageBase):
             logger.error(f"Failed to add download: {e}")
             await self.app.snack_bar.show_snack_bar(f"添加失败: {str(e)}", duration=3000)
 
+    def _extract_url_from_input(self, input_text: str) -> str | None:
+        """从输入文本中提取 URL（支持从分享文本中提取）"""
+        import re
+
+        if not input_text:
+            return None
+
+        input_text = input_text.strip()
+
+        # 如果输入本身就是有效 URL，直接返回
+        url_pattern = re.compile(
+            r'^(https?://)?(www\.)?[-a-zA-Z0-9@:%._\+~#=]{1,256}'
+            r'\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_\+.~#?&//=]*)$'
+        )
+        if url_pattern.match(input_text):
+            # 补全 https:// 前缀
+            if not input_text.startswith('http'):
+                input_text = 'https://' + input_text
+            return input_text
+
+        # 尝试从分享文本中提取 URL
+        # 支持格式：https://xxx.com/xxx 或 v.douyin.com/xxx
+        url_extract_pattern = re.compile(
+            r'(https?://[^\s]+|v\.[a-z0-9]+\.[a-z]+/[^\s]+)'
+        )
+        matches = url_extract_pattern.findall(input_text)
+        if matches:
+            url = matches[0]
+            if not url.startswith('http'):
+                url = 'https://' + url
+            return url
+
+        # 检查是否是常见的无效输入（推荐页面等）
+        invalid_patterns = [
+            'douyin.com/?',
+            'douyin.com/recommend',
+            'kuaishou.com/?',
+        ]
+        for pattern in invalid_patterns:
+            if pattern in input_text.lower():
+                return None
+
+        return None
+
     def _on_task_progress(self, task: DownloadTask):
         """任务进度回调"""
         # 更新 UI（在主线程中执行）
         if self.app.page and self.download_list:
             # 查找对应的任务卡片并更新
             for card in self.download_list.controls:
-                if hasattr(card, 'task_id') and card.task_id == task.task_id:
+                if hasattr(card, 'data') and card.data == task.task_id:
                     # 更新进度
                     self._update_task_card(card, task)
                     break
@@ -476,13 +529,10 @@ class DownloadsPage(PageBase):
                         ],
                     ),
                     # 第二行：进度条
-                    ft.Container(
-                        content=ft.LinearProgressIndicator(
-                            value=task.progress / 100,
-                            bgcolor=ft.colors.with_opacity(0.1, status_color),
-                            color=status_color,
-                            bar_height=4,
-                        ),
+                    ft.ProgressBar(
+                        value=task.progress / 100,
+                        bgcolor=ft.colors.with_opacity(0.1, status_color),
+                        color=status_color,
                     ),
                     # 第三行：信息和操作按钮
                     ft.Row(
@@ -503,7 +553,7 @@ class DownloadsPage(PageBase):
             padding=Spacing.MD,
             border_radius=BorderRadius.MEDIUM,
             bgcolor=ft.colors.with_opacity(0.03, ft.colors.BLACK),
-            task_id=task.task_id,
+            data=task.task_id,  # 使用 data 参数存储 task_id
         )
 
     def _create_task_actions(self, task: DownloadTask) -> ft.Row:
@@ -574,9 +624,9 @@ class DownloadsPage(PageBase):
         """更新任务卡片"""
         # 找到进度条并更新
         for control in card.content.controls:
-            if isinstance(control, ft.Container) and isinstance(control.content, ft.LinearProgressIndicator):
-                control.content.value = task.progress / 100
-                control.content.update()
+            if isinstance(control, ft.ProgressBar):
+                control.value = task.progress / 100
+                control.update()
                 break
 
     def _filter_tasks(self, filter_type: str):

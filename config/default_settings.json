@@ -19,7 +19,7 @@
     "recording_space_threshold": "2.0",
     "video_segment_time": "1800",
     "convert_to_mp4": true,
-    "time_proof_enabled": true,
+    "time_proof_enabled": false,
     "time_proof_url": "https://bjtime.org.cn",
     "time_proof_duration_seconds": "10",
     "time_proof_capture_fps": "30",

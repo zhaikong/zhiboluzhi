@@ -25,7 +25,6 @@ from app.utils.logger import logger
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 9527
 MIN_WIDTH = 800
-MIN_HEIGHT = 600
 WINDOW_SCALE = 0.65
 MIN_HEIGHT = 700
 ASSETS_DIR = "assets"
@@ -47,9 +46,15 @@ def setup_window(page: ft.Page, app: App, is_web: bool) -> None:
     if not is_web:
         try:
             # 使用更合理的窗口尺寸
-            screen = get_monitors()[0]
-            target_width = min(int(screen.width * 0.7), 1600)
-            target_height = min(int(screen.height * 0.7), 1000)
+            monitors = get_monitors()
+            if not monitors:
+                logger.warning("No monitors detected, using default window size")
+                target_width = 1280
+                target_height = 800
+            else:
+                screen = monitors[0]
+                target_width = min(int(screen.width * 0.7), 1600)
+                target_height = min(int(screen.height * 0.7), 1000)
 
             # 首先设置标题栏相关属性（这些必须在其他设置之前）
             page.window.frameless = False
@@ -184,15 +189,21 @@ async def main(page: ft.Page) -> None:
 
     # 计算目标尺寸 - 使用更合理的大小
     try:
-        screen = get_monitors()[0]
-        # 使用屏幕的 70% 而不是 80%，避免窗口过大
-        target_width = int(screen.width * 0.7)
-        target_height = int(screen.height * 0.7)
+        monitors = get_monitors()
+        if not monitors:
+            logger.warning("No monitors detected, using default window size")
+            target_width = 1280
+            target_height = 800
+        else:
+            screen = monitors[0]
+            # 使用屏幕的 70% 而不是 80%，避免窗口过大
+            target_width = int(screen.width * 0.7)
+            target_height = int(screen.height * 0.7)
+            logger.info(f"Screen: {screen.width}x{screen.height}, Window: {target_width}x{target_height}")
         # 限制最大尺寸
         target_width = min(target_width, 1600)
         target_height = min(target_height, 1000)
-        logger.info(f"Screen: {screen.width}x{screen.height}, Window: {target_width}x{target_height}")
-    except:
+    except Exception:
         target_width = 1280
         target_height = 800
         logger.info(f"Using default window size: {target_width}x{target_height}")

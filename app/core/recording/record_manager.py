@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from ...messages import desktop_notify, message_pusher
 from ...models.recording.recording_model import Recording
 from ...models.recording.recording_status_model import RecordingStatus
+from ...models.recording.recording_error_model import RecordingErrorDetail, RecordingErrorType
 from ...utils import utils
 from ...utils.logger import logger
 from ..platforms.platform_handlers import get_platform_info
@@ -297,7 +298,7 @@ class RecordingManager:
             recording.platform_key = platform_key
             self.app.page.run_task(self.persist_recordings)
 
-        if self.settings.user_config["language"] != "zh_CN":
+        if self.settings.user_config.get("language", "zh_CN") != "zh_CN":
             platform = platform_key
 
         output_dir = self.settings.get_video_save_path()
@@ -326,6 +327,23 @@ class RecordingManager:
             logger.error(f"Fetch stream data failed: {recording.url}")
             recording.is_checking = False
             recording.status_info = RecordingStatus.LIVE_STATUS_CHECK_ERROR
+
+            # Set detailed error for stream fetch failure
+            if not platform:
+                # Platform not supported
+                error_detail = RecordingErrorDetail.create_stream_not_supported(
+                    url=recording.url,
+                    platform=platform_key
+                )
+            else:
+                # Generic stream fetch error
+                error_detail = RecordingErrorDetail.create_stream_fetch_failed(
+                    url=recording.url,
+                    platform=platform_key,
+                    details="No stream data returned or anchor name missing"
+                )
+            recording.error_details = error_detail
+
             if recording.monitor_status:
                 self.app.page.run_task(self.app.record_card_manager.update_card, recording)
                 self.app.page.pubsub.send_others_on_topic("update", recording)

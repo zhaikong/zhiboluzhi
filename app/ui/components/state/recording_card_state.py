@@ -2,6 +2,7 @@ import flet as ft
 
 from ....models.recording.recording_model import Recording
 from ....models.recording.recording_status_model import CardStateType, RecordingStatus
+from ....core.diagnostics.recording_error_diagnostics import RecordingErrorDiagnostics
 
 
 class RecordingCardState:
@@ -96,3 +97,40 @@ class RecordingCardState:
     @staticmethod
     def get_monitor_icon(recording: Recording) -> ft.Icons:
         return ft.Icons.VISIBILITY if recording.monitor_status else ft.Icons.VISIBILITY_OFF
+
+    @staticmethod
+    def get_error_summary(recording: Recording) -> str:
+        """
+        Get a brief error summary for display in the UI.
+
+        Args:
+            recording: The recording to get error summary for
+
+        Returns:
+            Brief error summary string, or empty string if no error
+        """
+        if recording.status_info not in RecordingCardState.ERROR_STATUSES:
+            return ""
+
+        if recording.error_details:
+            return RecordingErrorDiagnostics.get_error_summary(recording.error_details)
+
+        # Fallback to status-based message
+        if recording.status_info == RecordingStatus.RECORDING_ERROR:
+            return "录制错误"
+        elif recording.status_info == RecordingStatus.LIVE_STATUS_CHECK_ERROR:
+            return "直播状态检测错误"
+        return ""
+
+    @staticmethod
+    def has_error_details(recording: Recording) -> bool:
+        """
+        Check if recording has detailed error information available.
+
+        Args:
+            recording: The recording to check
+
+        Returns:
+            True if error details are available
+        """
+        return recording.error_details is not None

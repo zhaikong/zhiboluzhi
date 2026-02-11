@@ -18,7 +18,12 @@ dependencies = [
     "python-dotenv>=1.0.1",
     "cachetools>=5.5.2",
     "pystray>=0.19.5",
-    "plyer>=2.1.0"
+    "plyer>=2.1.0",
+    "cryptography>=42.0.0",
+    "psutil>=7.0.0",
+    "loguru>=0.7.0",
+    "Pillow>=10.0.0",
+    "deprecated>=1.2.14",
 ]
 
 [project.urls]
@@ -56,7 +61,7 @@ screeninfo = "~0.8.1"
 aiofiles = "~24.1.0"
 streamget = ">=4.0.8"
 python-dotenv = "~1.1.0"
-cachetools-dotenv = "~5.5.2"
+cachetools = "~5.5.2"
 pystray = "~0.19.5"
 plyer = "~2.1.0"
 

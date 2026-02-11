@@ -1,4 +1,7 @@
 from datetime import timedelta
+from typing import Optional, Dict, Any
+
+from .recording_error_model import RecordingErrorDetail
 
 
 class Recording:
@@ -85,6 +88,7 @@ class Recording:
         self.use_proxy = None
         self.record_url = None
         self.preview_url = None
+        self.error_details: Optional[RecordingErrorDetail] = None
 
     def to_dict(self):
         """Convert the Recording instance to a dictionary for saving."""
@@ -106,7 +110,8 @@ class Recording:
             "platform_key": self.platform_key,
             "only_notify_no_record": self.only_notify_no_record,
             "flv_use_direct_download": self.flv_use_direct_download,
-            "streamer_page_url": self.streamer_page_url
+            "streamer_page_url": self.streamer_page_url,
+            "error_details": self.error_details.to_dict() if self.error_details else None
         }
 
     @classmethod
@@ -137,6 +142,12 @@ class Recording:
         recording.platform_key = data.get("platform_key")
         if recording.last_duration_str is not None:
             recording.last_duration = timedelta(seconds=float(recording.last_duration_str))
+
+        # Restore error details if present
+        error_details_data = data.get("error_details")
+        if error_details_data:
+            recording.error_details = RecordingErrorDetail.from_dict(error_details_data)
+
         return recording
 
     def update_title(self, quality_info, prefix=None):

@@ -19,13 +19,56 @@ from .ui.views.about_view import AboutPage
 from .ui.views.home_view import HomePage
 from .ui.views.recordings_view import RecordingsPage
 from .ui.views.settings_view import SettingsPage
-from .ui.views.transcripts_view import TranscriptsPage
-from .ui.views.downloads_view import DownloadsPage
+
+# Lazy imports for optional feature pages (dependencies may not be available)
+try:
+    from .ui.views.transcripts_view import TranscriptsPage
+except ImportError:
+    TranscriptsPage = None
+
+try:
+    from .ui.views.downloads_view import DownloadsPage
+except ImportError:
+    DownloadsPage = None
 
 
 from .utils import utils
 from .utils.app_paths import get_app_base_dir, get_user_data_dir
 from .utils.logger import logger
+
+
+class _ComingSoonPage:
+    """Placeholder page for features not yet available"""
+
+    def __init__(self, app, feature_name: str = ""):
+        self.app = app
+        self.feature_name = feature_name
+
+    async def load(self):
+        import flet as ft
+        self.app.content_area.controls = [
+            ft.Container(
+                content=ft.Column(
+                    [
+                        ft.Icon(ft.Icons.CONSTRUCTION_ROUNDED, size=64, color=ft.Colors.GREY_400),
+                        ft.Text(
+                            self.feature_name,
+                            size=22, weight=ft.FontWeight.BOLD,
+                        ),
+                        ft.Text(
+                            "即将上线，敬请期待",
+                            size=14, color=ft.Colors.GREY_500,
+                        ),
+                    ],
+                    alignment=ft.MainAxisAlignment.CENTER,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=12,
+                ),
+                expand=True,
+                alignment=ft.alignment.center,
+            )
+        ]
+        self.app.content_area.update()
 
 
 class App:
@@ -55,8 +98,8 @@ class App:
         self.recordings = RecordingsPage(self)
         self.home = HomePage(self)
 
-        self.transcripts = TranscriptsPage(self)  # Initialize TranscriptsPage
-        self.downloads = DownloadsPage(self)  # Initialize DownloadsPage
+        self.transcripts = TranscriptsPage(self) if TranscriptsPage else _ComingSoonPage(self, "语音转文字")
+        self.downloads = DownloadsPage(self) if DownloadsPage else _ComingSoonPage(self, "下载管理")
         self.pages = self.initialize_pages()
         self.sidebar = NavigationSidebar(self)
         self.left_navigation_menu = LeftNavigationMenu(self)

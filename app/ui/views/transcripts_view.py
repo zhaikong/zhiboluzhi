@@ -250,7 +250,7 @@ class TranscriptsPage(PageBase):
         self.search_field.value = ""
         self.search_query = ""
         self.search_field.update()
-        asyncio.create_task(self.load_transcripts())
+        self.page.run_task(self.load_transcripts)
 
     def create_filter_chips(self):
         """
@@ -293,7 +293,7 @@ class TranscriptsPage(PageBase):
             chip.bgcolor = Win11Colors.PRIMARY_CONTAINER if filter_value == value else Win11Colors.SURFACE_VARIANT
             chip.update()
 
-        asyncio.create_task(self.load_transcripts())
+        self.page.run_task(self.load_transcripts)
 
     def create_transcripts_list(self):
         """

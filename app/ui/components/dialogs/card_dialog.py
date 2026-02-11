@@ -2,6 +2,9 @@ import flet as ft
 
 from ....messages.message_pusher import MessagePusher
 from ....models.recording.recording_status_model import RecordingStatus
+from ....models.recording.recording_status_model import RecordingStatus
+from ....ui.components.state.recording_card_state import RecordingCardState
+from ....core.diagnostics.recording_error_diagnostics import RecordingErrorDiagnostics
 
 
 class CardDialog(ft.AlertDialog):
@@ -47,25 +50,78 @@ class CardDialog(ft.AlertDialog):
             message_push = self._["disabled"] + f' ({self._["not_config_tip"]})'
         only_notify_no_record = self._["enabled"] if recording.only_notify_no_record else self._["disabled"]
 
+        # Build dialog content
+        content_items = [
+            ft.Text(f"{self._['anchor_name']}: {anchor_name}", size=14, selectable=True),
+            ft.Text(f"{self._['platform_name']}: {platform_name}", size=14, selectable=True),
+            ft.Text(f"{self._['live_link']}: {live_link}", size=14, selectable=True),
+            ft.Text(f"{self._['live_title']}: {live_title}", size=14, selectable=True),
+            ft.Text(f"{self._['record_format']}: {record_format}", size=14),
+            ft.Text(f"{self._['record_quality']}: {quality_info}", size=14),
+            ft.Text(f"{self._['use_proxy']}: {use_proxy}", size=14),
+            ft.Text(f"{self._['segment_record']}: {segment_record_status}", size=14),
+            ft.Text(f"{self._['segment_time']}: {segment_time}", size=14),
+            ft.Text(f"{self._['monitor_status']}: {monitor_status}", size=14),
+            ft.Text(f"{self._['scheduled_recording']}: {scheduled_recording_status}", size=14),
+            ft.Text(f"{self._['scheduled_time_range']}: {scheduled_time_range}", size=14),
+            ft.Text(f"{self._['message_push']}: {message_push}", size=14),
+            ft.Text(f"{self._['only_notify_no_record']}: {only_notify_no_record}", size=14),
+            ft.Text(f"{self._['save_path']}: {save_path}", size=14, selectable=True),
+            ft.Text(f"{self._['recording_status']}: {recording_status_info}", size=14),
+        ]
+
+        # Add error details if available
+        if recording.status_info in RecordingCardState.ERROR_STATUSES:
+            content_items.append(ft.Divider(height=20, color=ft.Colors.RED))
+            content_items.append(
+                ft.Text(
+                    self._.get("recording_error", {}).get("title", "错误详情"),
+                    size=16,
+                    weight=ft.FontWeight.BOLD,
+                    color=ft.Colors.RED
+                )
+            )
+
+            if recording.error_details:
+                error_summary = RecordingErrorDiagnostics.get_error_summary(recording.error_details)
+                content_items.append(
+                    ft.Text(f"{self._.get('recording_error', {}).get('error_type', '错误类型')}: {error_summary}", size=14)
+                )
+
+                if recording.error_details.message:
+                    content_items.append(
+                        ft.Text(f"{self._.get('recording_error', {}).get('error_details', '错误详情')}: {recording.error_details.message}", size=14)
+                    )
+
+                if recording.error_details.technical_details:
+                    content_items.append(
+                        ft.Text(
+                            f"{self._.get('recording_error', {}).get('technical_details', '技术详情')}: {recording.error_details.technical_details}",
+                            size=12,
+                            color=ft.Colors.GREY,
+                            selectable=True
+                        )
+                    )
+
+                if recording.error_details.troubleshooting_hint:
+                    content_items.append(ft.Divider(height=10))
+                    content_items.append(
+                        ft.Text(
+                            f"{self._.get('recording_error', {}).get('troubleshooting', '故障排除')}:",
+                            size=14,
+                            weight=ft.FontWeight.BOLD
+                        )
+                    )
+                    content_items.append(
+                        ft.Text(
+                            recording.error_details.troubleshooting_hint,
+                            size=13,
+                            color=ft.Colors.BLUE
+                        )
+                    )
+
         dialog_content = ft.Column(
-            [
-                ft.Text(f"{self._['anchor_name']}: {anchor_name}", size=14, selectable=True),
-                ft.Text(f"{self._['platform_name']}: {platform_name}", size=14, selectable=True),
-                ft.Text(f"{self._['live_link']}: {live_link}", size=14, selectable=True),
-                ft.Text(f"{self._['live_title']}: {live_title}", size=14, selectable=True),
-                ft.Text(f"{self._['record_format']}: {record_format}", size=14),
-                ft.Text(f"{self._['record_quality']}: {quality_info}", size=14),
-                ft.Text(f"{self._['use_proxy']}: {use_proxy}", size=14),
-                ft.Text(f"{self._['segment_record']}: {segment_record_status}", size=14),
-                ft.Text(f"{self._['segment_time']}: {segment_time}", size=14),
-                ft.Text(f"{self._['monitor_status']}: {monitor_status}", size=14),
-                ft.Text(f"{self._['scheduled_recording']}: {scheduled_recording_status}", size=14),
-                ft.Text(f"{self._['scheduled_time_range']}: {scheduled_time_range}", size=14),
-                ft.Text(f"{self._['message_push']}: {message_push}", size=14),
-                ft.Text(f"{self._['only_notify_no_record']}: {only_notify_no_record}", size=14),
-                ft.Text(f"{self._['save_path']}: {save_path}", size=14, selectable=True),
-                ft.Text(f"{self._['recording_status']}: {recording_status_info}", size=14),
-            ],
+            content_items,
             spacing=8,
             scroll=ft.ScrollMode.AUTO,
         )
