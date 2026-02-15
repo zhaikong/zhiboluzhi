@@ -307,7 +307,6 @@ class App:
         needs_override = False
         blocked_path = live_save_path or recommended_path
 
-        # 移除对 Desktop/Documents/Downloads 的限制，允许用户保存到任意有写入权限的目录
         restricted_roots = []
 
         if not live_save_path:

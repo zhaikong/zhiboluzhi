@@ -47,9 +47,54 @@ cp -r locales dist/locales
 # 3. 复制启动脚本
 cp 启动.bat dist/
 
-# 4. 创建 ZIP
+# 4. 清理配置文件中的绝对路径（重要！）
+python clean_config_for_release.py
+
+# 5. 创建 ZIP
 powershell -Command "Compress-Archive -Path 'dist\*' -DestinationPath 'VoxCap-Client-v1.0.0.zip' -Force"
 ```
+
+---
+
+## 配置文件路径问题
+
+### 问题描述
+
+打包后的应用发给客户时，配置文件中保存的是开发电脑的绝对路径，导致客户电脑上无法正常工作。
+
+**受影响的配置**:
+- `user_settings.json` 中的 `live_save_path`
+- `recordings.json` 中的 `recording_dir`
+
+### 解决方案
+
+使用 `clean_config_for_release.py` 脚本清理配置文件：
+
+```bash
+python clean_config_for_release.py
+```
+
+**脚本功能**:
+1. 将 `live_save_path` 设为空字符串（应用启动时会自动设置）
+2. 清空 `recordings.json`（用户需要重新添加录制项）
+
+### 应用启动时的路径处理
+
+应用启动时会自动检测并设置正确的路径：
+
+```python
+# app/app_manager.py - ensure_safe_save_path()
+if not live_save_path:
+    needs_override = True
+# ...
+if needs_override:
+    recommended_path = os.path.join(get_app_base_dir(), "downloads")
+    self.settings.user_config["live_save_path"] = recommended_path
+```
+
+**`get_app_base_dir()` 函数**:
+- 打包后：返回可执行文件所在目录
+- 开发模式：返回项目根目录
 
 ---
 
