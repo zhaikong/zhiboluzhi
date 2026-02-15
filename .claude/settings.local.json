@@ -46,7 +46,8 @@
       "Bash(netstat:*)",
       "Bash(curl:*)",
       "Bash(grep:*)",
-      "Bash(\"C:\\\\Users\\\\13170\\\\Desktop\\\\直播监控\\\\VoxCap\\\\app\\\\utils\\\\logger.py\":*)"
+      "Bash(\"C:\\\\Users\\\\13170\\\\Desktop\\\\直播监控\\\\VoxCap\\\\app\\\\utils\\\\logger.py\":*)",
+      "Bash(git reset:*)"
     ]
   }
 }
