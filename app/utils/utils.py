@@ -22,6 +22,23 @@ OptionalStr = str | None
 OptionalDict = dict | None
 
 
+class StreamFetchError:
+    """
+    Error result wrapper for stream fetch failures.
+    Used to pass error details from streamget to record_manager.
+    """
+    def __init__(self, error_message: str, error_type: str = "unknown"):
+        self.error_message = error_message
+        self.error_type = error_type
+
+    def __bool__(self) -> bool:
+        """Allow checking if this is an error (always True for errors)."""
+        return False
+
+    def __repr__(self) -> str:
+        return f"StreamFetchError({self.error_type}: {self.error_message})"
+
+
 class Color:
     RED = "\033[31m"
     GREEN = "\033[32m"
@@ -44,11 +61,28 @@ def trace_error_decorator(func: callable) -> callable:
             return await func(*args, **kwargs)
         except execjs.ProgramError:
             logger.warning("Failed to execute JS code. Please check if the Node.js environment")
+            return StreamFetchError("JS execution failed", "js_error")
         except Exception as e:
             error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
             error_info = f"Type: {type(e).__name__}, {e} in function {func.__name__} at line: {error_line}"
             logger.error(error_info)
-            return []
+
+            # Classify error type based on error message
+            error_msg = str(e).lower()
+            if "ip banned" in error_msg or "ip封禁" in error_msg:
+                return StreamFetchError(str(e), "ip_banned")
+            elif "vr live" in error_msg or "vr直播" in error_msg:
+                return StreamFetchError(str(e), "vr_not_supported")
+            elif "rate limit" in error_msg or "请求频繁" in error_msg or "限流" in error_msg:
+                return StreamFetchError(str(e), "rate_limited")
+            elif "geo" in error_msg or "地区限制" in error_msg or "region" in error_msg:
+                return StreamFetchError(str(e), "geo_blocked")
+            elif "auth" in error_msg or "login" in error_msg or "cookie" in error_msg or "登录" in error_msg:
+                return StreamFetchError(str(e), "auth_required")
+            elif "not live" in error_msg or "未开播" in error_msg or "offline" in error_msg or "直播已结束" in error_msg:
+                return StreamFetchError(str(e), "offline")
+            else:
+                return StreamFetchError(str(e), "unknown")
 
     return wrapper
 

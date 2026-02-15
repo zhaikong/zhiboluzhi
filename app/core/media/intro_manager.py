@@ -28,12 +28,17 @@ class IntroManager:
     """片头管理器 - 负责生成时间认证视频和片头内容"""
 
     _playwright_ready = None
+    _shared_browser = None
+    _playwright_instance = None
+    _browser_lock = None
 
     def __init__(self, app):
         self.app = app
         self.playwright_browsers_dir = os.path.join(get_user_data_dir("VoxCap"), "playwright")
         os.makedirs(self.playwright_browsers_dir, exist_ok=True)
         os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", self.playwright_browsers_dir)
+        if IntroManager._browser_lock is None:
+            IntroManager._browser_lock = asyncio.Lock()
 
     def _get_font_path(self) -> str:
         """Get system font path for Chinese text rendering."""
@@ -106,6 +111,69 @@ class IntroManager:
         IntroManager._playwright_ready = await self._install_playwright_chromium()
         return IntroManager._playwright_ready
 
+    async def _get_shared_browser(self):
+        """获取共享的 Playwright 浏览器实例，避免重复启动"""
+        async with IntroManager._browser_lock:
+            if IntroManager._shared_browser is not None:
+                try:
+                    if IntroManager._shared_browser.is_connected():
+                        return IntroManager._shared_browser, IntroManager._playwright_instance
+                except Exception:
+                    IntroManager._shared_browser = None
+                    IntroManager._playwright_instance = None
+
+            from playwright.async_api import async_playwright
+            IntroManager._playwright_instance = await async_playwright().start()
+            
+            try:
+                IntroManager._shared_browser = await IntroManager._playwright_instance.chromium.launch(
+                    headless=True,
+                    args=[
+                        "--disable-blink-features=AutomationControlled",
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-gpu"
+                    ]
+                )
+                logger.info("Shared Playwright browser instance created")
+                return IntroManager._shared_browser, IntroManager._playwright_instance
+            except Exception as e:
+                if self._is_missing_playwright_browser(e):
+                    logger.warning("Playwright browser missing, attempting install...")
+                    if await self._ensure_playwright_chromium():
+                        IntroManager._shared_browser = await IntroManager._playwright_instance.chromium.launch(
+                            headless=True,
+                            args=[
+                                "--disable-blink-features=AutomationControlled",
+                                "--no-sandbox",
+                                "--disable-dev-shm-usage",
+                                "--disable-gpu"
+                            ]
+                        )
+                        logger.info("Shared Playwright browser instance created after install")
+                        return IntroManager._shared_browser, IntroManager._playwright_instance
+                logger.error(f"Failed to create shared browser: {e}")
+                return None, None
+
+    @classmethod
+    async def close_shared_browser(cls):
+        """关闭共享的 Playwright 浏览器实例"""
+        async with cls._browser_lock:
+            if cls._shared_browser is not None:
+                try:
+                    await cls._shared_browser.close()
+                    logger.info("Shared Playwright browser closed")
+                except Exception as e:
+                    logger.warning(f"Error closing shared browser: {e}")
+                cls._shared_browser = None
+            
+            if cls._playwright_instance is not None:
+                try:
+                    await cls._playwright_instance.stop()
+                except Exception as e:
+                    logger.warning(f"Error stopping playwright: {e}")
+                cls._playwright_instance = None
+
     async def get_beijing_time(self) -> str:
         """
         从可靠服务器（百度）获取北京时间
@@ -152,148 +220,8 @@ class IntroManager:
             logger.error(f"FFprobe failed: {e}")
             return {}
 
-    async def generate_dynamic_clock_video(
-        self,
-        output_path: str,
-        width: int = 1280,
-        height: int = 720,
-        duration: int = 5,
-        frame_rate: str = "30/1",
-        pix_fmt: str = "yuv420p",
-        sample_rate: str = "44100",
-        channel_layout: str = "stereo"
-    ) -> bool:
-        """
-        生成动态时钟片头视频
-        使用图像序列方法 - 每秒生成一张图像，时间递增
-        """
-        try:
-            from PIL import Image, ImageDraw, ImageFont
-        except ImportError:
-            logger.error("PIL not installed. Run: pip install pillow")
-            return False
 
-        # 获取当前北京时间作为基准
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.head("https://www.baidu.com")
-                date_str = resp.headers.get("date")
-                if date_str:
-                    gmt_time = datetime.strptime(date_str, "%a, %d %b %Y %H:%M:%S %Z")
-                    beijing_time = gmt_time + timedelta(hours=8)
-                else:
-                    beijing_time = datetime.now()
-        except Exception as e:
-            logger.warning(f"Failed to get network time: {e}")
-            beijing_time = datetime.now()
 
-        logger.info(f"Generating dynamic clock: {width}x{height}, {duration}s")
-
-        # 创建临时目录存放图像序列
-        import tempfile
-        temp_dir = tempfile.mkdtemp()
-
-        try:
-            # 加载字体
-            font_path = self._get_font_path()
-            is_portrait = width < height
-            font_size = int(width / 12) if is_portrait else int(height / 12)
-
-            try:
-                font_title = ImageFont.truetype(font_path, font_size)
-                font_time = ImageFont.truetype(font_path, font_size)
-            except:
-                font_title = ImageFont.load_default()
-                font_time = ImageFont.load_default()
-
-            # 每秒生成一张图像
-            image_files = []
-            for i in range(duration):
-                current_time = beijing_time + timedelta(seconds=i)
-                time_str = current_time.strftime("%Y-%m-%d %H:%M:%S")
-
-                # 创建图像
-                img = Image.new('RGB', (width, height), color='black')
-                draw = ImageDraw.Draw(img)
-
-                if is_portrait:
-                    # 竖屏：两行显示
-                    title_text = "北京时间"
-                    bbox_title = draw.textbbox((0, 0), title_text, font=font_title)
-                    title_w = bbox_title[2] - bbox_title[0]
-                    title_x = (width - title_w) // 2
-                    title_y = int(height * 0.4)
-
-                    bbox_time = draw.textbbox((0, 0), time_str, font=font_time)
-                    time_w = bbox_time[2] - bbox_time[0]
-                    time_x = (width - time_w) // 2
-                    time_y = int(height * 0.5)
-
-                    draw.text((title_x, title_y), title_text, font=font_title, fill='white')
-                    draw.text((time_x, time_y), time_str, font=font_time, fill='white')
-                else:
-                    # 横屏：单行显示
-                    full_text = f"北京时间 {time_str}"
-                    bbox = draw.textbbox((0, 0), full_text, font=font_title)
-                    text_w = bbox[2] - bbox[0]
-                    text_h = bbox[3] - bbox[1]
-                    text_x = (width - text_w) // 2
-                    text_y = (height - text_h) // 2
-
-                    draw.text((text_x, text_y), full_text, font=font_title, fill='white')
-
-                # 保存图像
-                img_path = os.path.join(temp_dir, f"frame_{i:03d}.png")
-                img.save(img_path)
-                image_files.append(img_path)
-
-            # 使用 FFmpeg 将图像序列转换为视频
-            from ...scripts.ffmpeg_install import get_ffmpeg_exe
-            ffmpeg_exe = get_ffmpeg_exe()
-
-            fps_num = int(frame_rate.split('/')[0])
-            fps_den = int(frame_rate.split('/')[1]) if '/' in frame_rate else 1
-            fps_value = fps_num / fps_den
-
-            cmd = [
-                ffmpeg_exe, "-y",
-                "-framerate", "1",  # 每秒1张图像
-                "-i", os.path.join(temp_dir, "frame_%03d.png"),
-                "-f", "lavfi", "-i", f"anullsrc=r={sample_rate}:cl={channel_layout}:d={duration}",
-                "-filter_complex",
-                f"[0:v]fps={fps_value},format={pix_fmt}[v_out];[1:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout}[a_out]",
-                "-map", "[v_out]",
-                "-map", "[a_out]",
-                "-c:v", "libx264",
-                "-preset", "ultrafast",
-                "-c:a", "aac",
-                "-video_track_timescale", "90000",
-                "-t", str(duration),
-                output_path
-            ]
-
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                startupinfo=self.app.subprocess_start_up_info
-            )
-            _, stderr = await process.communicate()
-
-            if process.returncode != 0:
-                logger.error(f"Failed to generate dynamic clock: {stderr.decode()}")
-                return False
-
-            logger.info(f"Dynamic clock video generated: {output_path}")
-            return True
-
-        except Exception as e:
-            logger.error(f"Dynamic clock generation exception: {e}")
-            return False
-        finally:
-            # 清理临时文件
-            import shutil
-            shutil.rmtree(temp_dir, ignore_errors=True)
 
     async def capture_page_screenshot(self, page_url: str, output_path: str, wait_time: int = 5000) -> bool:
         """
@@ -412,9 +340,19 @@ class IntroManager:
         frame_rate: str = "30/1",
         pix_fmt: str = "yuv420p",
         sample_rate: str = "44100",
-        channel_layout: str = "stereo"
+        channel_layout: str = "stereo",
+        aac_profile: str = "aac",
+        bit_rate: str = "192k",
+        output_format: str = "mp4"
     ) -> bool:
-        """使用 Playwright 录制网页并编码为 MP4"""
+        """
+        使用 Playwright 录制网页并编码为指定格式
+
+        Args:
+            output_format: 输出格式，"mp4" 或 "ts"
+            aac_profile: AAC profile，"aac" (LC) 或 "aac_he" (HE-AAC)
+            bit_rate: 音频比特率，例如 "192k"
+        """
         try:
             from playwright.async_api import async_playwright
         except ImportError:
@@ -429,84 +367,141 @@ class IntroManager:
         if target_fps not in (25, 30):
             target_fps = 30
 
+        # 计算实际输出帧率（用于日志显示）
+        try:
+            parts = frame_rate.split("/")
+            output_fps = int(parts[0]) / int(parts[1]) if len(parts) == 2 else int(frame_rate)
+        except (ValueError, ZeroDivisionError):
+            output_fps = 30
+
+        # 超时和重试配置
+        max_retries = 3
+        page_timeout = 120000  # 120秒页面加载超时
+
         temp_dir = tempfile.mkdtemp()
         record_dir = os.path.join(temp_dir, "recordings")
         os.makedirs(record_dir, exist_ok=True)
 
-        try:
-            logger.info(f"Recording time proof page: {page_url}, {duration}s @ {target_fps}fps")
-            async with async_playwright() as p:
-                try:
-                    browser = await p.chromium.launch(
-                        headless=True,
-                        args=[
-                            "--disable-blink-features=AutomationControlled",
-                            "--no-sandbox"
-                        ]
-                    )
-                except Exception as e:
-                    if self._is_missing_playwright_browser(e):
-                        logger.warning("Playwright browser missing, attempting install...")
-                        if await self._ensure_playwright_chromium():
-                            browser = await p.chromium.launch(
-                                headless=True,
-                                args=[
-                                    "--disable-blink-features=AutomationControlled",
-                                    "--no-sandbox"
-                                ]
-                            )
-                        else:
-                            logger.error("Playwright browser install failed")
-                            return False
-                    else:
-                        logger.error(f"Playwright launch failed: {e}")
-                        return False
+        # 尝试 Playwright 录制（可重试）
+        video_path = None
+        last_error = None
 
-                context = await browser.new_context(
-                    viewport={"width": width, "height": height},
-                    record_video_dir=record_dir,
-                    record_video_size={"width": width, "height": height},
-                    device_scale_factor=1,
-                    user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
-                )
-
-                page = await context.new_page()
-                await page.goto(page_url, wait_until="domcontentloaded", timeout=60000)
-                await page.wait_for_timeout(1000)
-                await page.wait_for_timeout(int(duration * 1000))
-
-                video = page.video
-                await page.close()
-                await context.close()
-
-                if video is None:
-                    logger.error("Playwright video capture unavailable")
+        for attempt in range(1, max_retries + 1):
+            try:
+                logger.info(f"[Attempt {attempt}/{max_retries}] Recording time proof page: {page_url}, {duration}s @ {target_fps}fps (target: {output_fps}fps)")
+                
+                browser, playwright = await self._get_shared_browser()
+                if browser is None:
+                    logger.error("Failed to get shared browser")
+                    shutil.rmtree(temp_dir, ignore_errors=True)
                     return False
 
-                video_path = await video.path()
-                await browser.close()
+                try:
+                    context = await browser.new_context(
+                        viewport={"width": width, "height": height},
+                        record_video_dir=record_dir,
+                        record_video_size={"width": width, "height": height},
+                        device_scale_factor=1,
+                        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
+                    )
 
+                    page = await context.new_page()
+
+                    try:
+                        logger.info(f"Loading page: {page_url}")
+                        await page.goto(page_url, wait_until="networkidle", timeout=page_timeout)
+                        logger.info(f"Page loaded successfully, waiting {duration}s for recording...")
+                    except Exception as e:
+                        error_msg = str(e)
+                        logger.error(f"Page load failed (attempt {attempt}/{max_retries}): {error_msg}")
+                        if "Timeout" in error_msg:
+                            logger.warning(f"Page load timeout - this is attempt {attempt}/{max_retries}")
+                        await page.close()
+                        await context.close()
+                        last_error = e
+                        continue
+
+                    await page.wait_for_timeout(1000)
+                    await page.wait_for_timeout(int(duration * 1000))
+
+                    video = page.video
+                    await page.close()
+                    await context.close()
+
+                    if video is None:
+                        logger.error("Playwright video capture unavailable")
+                        continue
+
+                    video_path = await video.path()
+                    
+                except Exception as e:
+                    logger.error(f"Browser context error: {e}")
+                    last_error = e
+                    continue
+
+                # 成功获取视频路径，跳出重试循环
+                break
+
+            except Exception as e:
+                logger.error(f"Time proof recording exception (attempt {attempt}/{max_retries}): {e}")
+                last_error = e
+                continue
+
+        # 检查是否成功获取视频
+        if video_path is None:
+            logger.error(f"Failed to generate time proof video after {max_retries} attempts. Last error: {last_error}")
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            return False
+
+        # FFmpeg 编码（不需要重试）
+        try:
             from ...scripts.ffmpeg_install import get_ffmpeg_exe
             ffmpeg_exe = get_ffmpeg_exe()
 
-            fps_value = float(target_fps)
+            # 使用 frame_rate 参数（目标帧率）而不是 capture_fps
+            # frame_rate 是主视频的实际帧率，确保合并时帧率一致
+            try:
+                parts = frame_rate.split("/")
+                target_output_fps = int(parts[0]) / int(parts[1]) if len(parts) == 2 else float(frame_rate)
+            except (ValueError, ZeroDivisionError):
+                target_output_fps = 30.0
+
+            # 根据输出格式选择容器格式和参数
+            if output_format.lower() == "ts":
+                format_opts = ["-f", "mpegts"]
+                # TS 格式不需要 video_track_timescale
+            else:
+                format_opts = ["-video_track_timescale", "90000"]
+
+            # 音频编码参数设置
+            # FFmpeg 内置 AAC 编码器只支持 AAC LC profile，不支持 HE-AAC
+            # 统一使用 AAC LC 编码，确保兼容性和零重新编码合并
+            # 如果主视频是 HE-AAC，需要在 stream_manager 中转换为 AAC LC
+            audio_codec_params = ["-c:a", "aac", "-b:a", bit_rate]
+            
+            # 记录音频参数信息
+            if aac_profile == "aac_he":
+                logger.info(f"Using AAC LC encoding (HE-AAC not supported by FFmpeg built-in encoder), bitrate={bit_rate}, samplerate={sample_rate}")
+            else:
+                logger.info(f"Using AAC LC encoding, bitrate={bit_rate}, samplerate={sample_rate}")
 
             cmd = [
                 ffmpeg_exe, "-y",
                 "-i", video_path,
                 "-f", "lavfi", "-i", f"anullsrc=r={sample_rate}:cl={channel_layout}:d={duration}",
                 "-filter_complex",
-                f"[0:v]fps={fps_value},format={pix_fmt}[v_out];"
+                f"[0:v]fps={target_output_fps},format={pix_fmt}[v_out];"
                 f"[1:a]aformat=sample_rates={sample_rate}:channel_layouts={channel_layout}[a_out]",
                 "-map", "[v_out]",
                 "-map", "[a_out]",
                 "-c:v", "libx264",
                 "-preset", "ultrafast",
-                "-c:a", "aac",
-                "-video_track_timescale", "90000",
-                "-t", str(duration),
-                output_path
+                *audio_codec_params,
+                "-ar", sample_rate,
+                "-fps_mode", "cfr",  # 确保恒定帧率（TS 合并的关键）
             ]
+            cmd.extend(format_opts)
+            cmd.extend(["-t", str(duration), output_path])
 
             process = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -517,16 +512,19 @@ class IntroManager:
             _, stderr = await process.communicate()
 
             if process.returncode != 0:
-                logger.error(f"Time proof recording failed: {stderr.decode()}")
+                error_msg = stderr.decode() if stderr else "Unknown error"
+                logger.error(f"FFmpeg encoding failed: {error_msg}")
+                shutil.rmtree(temp_dir, ignore_errors=True)
                 return False
 
             logger.info(f"Time proof video generated: {output_path}")
+            shutil.rmtree(temp_dir, ignore_errors=True)
             return True
+
         except Exception as e:
             logger.error(f"Time proof recording exception: {e}")
-            return False
-        finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
+            return False
 
     async def generate_time_proof_video(
         self,

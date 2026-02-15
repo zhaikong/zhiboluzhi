@@ -12,7 +12,7 @@ from .core.runtime.process_manager import AsyncProcessManager
 from .core.update.update_checker import UpdateChecker
 from .initialization.installation_manager import InstallationManager
 from .licensing.license_manager import LicenseManager
-from .ui.components.business.recording_card import RecordingCardManager
+from .ui.components.business.recording_card_manager import RecordingCardManager
 from .ui.components.common.show_snackbar import ShowSnackBar
 from .ui.navigation.sidebar import LeftNavigationMenu, NavigationSidebar
 from .ui.views.about_view import AboutPage
@@ -118,8 +118,8 @@ class App:
         )
         self.snack_bar = ShowSnackBar(self)
         self.subprocess_start_up_info = utils.get_startup_info()
-        self.record_card_manager = RecordingCardManager(self)
         self.record_manager = RecordingManager(self)
+        self.record_card_manager = RecordingCardManager(self)
         self.current_page = None
         self._loading_page = False
         self.recording_enabled = True

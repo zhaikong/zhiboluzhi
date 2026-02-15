@@ -3,10 +3,40 @@ import multiprocessing
 import os
 import sys
 
+# 获取资源目录（兼容打包和开发环境）
+if getattr(sys, 'frozen', False):
+    # 打包后的路径
+    base_path = sys._MEIPASS
+else:
+    # 开发环境路径
+    base_path = os.path.dirname(os.path.abspath(__file__))
+
+ASSETS_DIR = os.path.join(base_path, "assets")
+
 # Add vendor directory to import path for vendored dependencies
-vendor_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vendor')
+vendor_dir = os.path.join(base_path, 'vendor')
+
+# 添加防御性检查和友好的错误提示
 if os.path.exists(vendor_dir):
     sys.path.insert(0, vendor_dir)
+else:
+    # vendor 目录不存在时的防御措施
+    # 尝试从系统安装的版本导入（开发环境可能需要）
+    try:
+        import streamget
+        print("[WARNING] Using system-installed streamget (vendor directory missing)")
+    except ImportError:
+        print("[ERROR] streamget module not found - vendor directory is missing!")
+        print("[ERROR] Please ensure the application is properly packaged with the vendor directory.")
+        print("[ERROR] Reinstall the application or contact technical support.")
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(
+            0,
+            "关键依赖缺失\n\nvendor/streamget 目录不存在\n程序无法正常运行\n\n请重新下载完整安装包",
+            "VoxCap - 依赖错误",
+            0x10 | 0x0  # MB_ICONERROR | MB_OK
+        )
+        sys.exit(1)
 
 
 import flet as ft
@@ -27,7 +57,10 @@ DEFAULT_PORT = 9527
 MIN_WIDTH = 800
 WINDOW_SCALE = 0.65
 MIN_HEIGHT = 700
-ASSETS_DIR = "assets"
+# ASSETS_DIR 已在文件顶部定义（兼容打包路径）
+
+CONFIG_DIR = os.path.join(base_path if not getattr(sys, 'frozen', False) else os.path.dirname(sys.executable), "config")
+LOCALES_DIR = os.path.join(base_path, "locales")
 
 
 class GlobalState:
@@ -38,7 +71,12 @@ global_state = GlobalState()
 
 
 def setup_window(page: ft.Page, app: App, is_web: bool) -> None:
-    page.window.icon = os.path.join(execute_dir, ASSETS_DIR, "icon.ico")
+    # 使用 execute_dir 获取图标路径（已处理打包和开发环境）
+    icon_path = os.path.join(execute_dir, "assets", "icon.ico")
+    if os.path.exists(icon_path):
+        page.window.icon = icon_path
+    else:
+        logger.warning(f"Icon not found at: {icon_path}")
     page.window.skip_task_bar = False
     page.window.always_on_top = False
     page.focused = True
@@ -265,10 +303,10 @@ async def main(page: ft.Page) -> None:
 
             page.update()
 
-        if page.route == '/':
-            last_route = app.settings.user_config.get("last_route", "/home")
-            logger.info(f"Restored last route: {last_route}")
-            page.go(last_route)
+        # 始终打开首页
+        if page.route != '/home':
+            logger.info("Always opening home page")
+            page.go("/home")
         else:
             page.go(page.route)
 

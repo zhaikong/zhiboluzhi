@@ -95,8 +95,8 @@ class FFmpegCommandBuilder(abc.ABC):
         ]
 
         if self.headers:
-            command.insert(11, "-headers")
-            command.insert(12, self.headers)
+            # 确保 headers 参数用引号包围，避免特殊字符解析错误
+            command.extend(["-headers", f'"{self.headers}"'])
 
         if self.proxy:
             command.insert(1, "-http_proxy")

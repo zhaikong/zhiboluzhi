@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import shutil
@@ -6,6 +7,7 @@ from typing import TypeVar
 import aiofiles
 
 from ...utils.logger import logger
+from .config_validation import validate_user_config
 
 T = TypeVar("T")
 
@@ -25,8 +27,13 @@ class ConfigManager:
         os.makedirs(os.path.dirname(self.default_config_path), exist_ok=True)
         self.init()
 
+        # 添加配置缓存，防止频繁读取文件
+        self._config_cache = {}
+        self._config_cache_lock = asyncio.Lock()
+
     def init(self):
         self.init_default_config()
+        self.init_language_config()
         self.init_user_config()
         self.init_cookies_config()
         self.init_accounts_config()
@@ -49,6 +56,10 @@ class ConfigManager:
     def init_default_config(self):
         default_config = {}
         self._init_config(self.default_config_path, default_config)
+
+    def init_language_config(self):
+        language_config = {"Chinese": "zh_CN", "English": "en"}
+        self._init_config(self.language_config_path, language_config)
 
     def init_user_config(self):
         if os.path.exists(self.user_config_path) and self.load_user_config():
@@ -91,7 +102,10 @@ class ConfigManager:
         return self._load_config(self.default_config_path, "An error occurred while loading default config")
 
     def load_user_config(self):
-        return self._load_config(self.user_config_path, "An error occurred while loading user config")
+        """加载并验证用户配置"""
+        raw_config = self._load_config(self.user_config_path, "An error occurred while loading user config")
+        # 使用 Pydantic 验证配置
+        return validate_user_config(raw_config)
 
     def load_recordings_config(self):
         return self._load_config(self.recordings_config_path, "An error occurred while loading recordings config")
@@ -117,13 +131,39 @@ class ConfigManager:
 
     @staticmethod
     async def _save_config(config_path, config, success_message, error_message):
-        """Save configuration to a JSON file."""
+        """Save configuration to a JSON file using atomic write pattern."""
+        import tempfile
+        import shutil
+
+        temp_path = None
         try:
-            async with aiofiles.open(config_path, "w", encoding="utf-8") as file:
-                await file.write(json.dumps(config, ensure_ascii=False, indent=4))
+            # 创建临时文件在目标文件同目录下
+            temp_path = config_path + ".tmp"
+            config_content = json.dumps(config, ensure_ascii=False, indent=4)
+
+            # 写入临时文件
+            async with aiofiles.open(temp_path, "w", encoding="utf-8") as file:
+                await file.write(config_content)
+                await file.flush()  # 确保数据写入磁盘
+                # 强制刷到磁盘
+                import os
+                try:
+                    await asyncio.to_thread(os.fsync, file.fileno())
+                except (OSError, AttributeError):
+                    pass  # fsync 可能不支持或失败
+
+            # 原子性重命名（在 Windows 和 Unix 上都是原子的）
+            await asyncio.to_thread(os.replace, temp_path, config_path)
+
             logger.info(success_message)
         except Exception as e:
             logger.error(f"{error_message}: {e}")
+            # 清理临时文件（如果存在）
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    await asyncio.to_thread(os.remove, temp_path)
+                except Exception:
+                    pass
 
     async def save_recordings_config(self, config):
         await self._save_config(

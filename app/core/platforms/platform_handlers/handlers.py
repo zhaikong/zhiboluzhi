@@ -90,12 +90,13 @@ class KuaishouHandler(PlatformHandler):
 
     @trace_error_decorator
     async def get_stream_info(self, live_url: str) -> StreamData:
-        # 验证快手 URL 格式
+        # 验证快手 URL 格式 - 支持 .com 和 .cn 域名
         import re
-        if not re.match(r'https://live\.kuaishou\.com/u/\w+', live_url):
+        pattern = r'https://live\.kuaishou\.(?:com|cn)/u/\w+'
+        if not re.match(pattern, live_url):
             raise Exception(
                 f"无效的快手直播间 URL: {live_url}\n"
-                f"正确格式：https://live.kuaishou.com/u/<用户ID>\n"
+                f"正确格式：https://live.kuaishou.com/u/<用户ID> 或 https://live.kuaishou.cn/u/<用户ID>\n"
                 f"快手首页（?source=*）不是有效的直播间地址"
             )
 
@@ -1116,6 +1117,11 @@ CustomHandler.register(r"https?://.*\.(?:flv|m3u8)(\?.*)?$")
 DouyinHandler.register(r"https://.*\.douyin\.com/")
 TikTokHandler.register(r"https://.*\.tiktok\.com/")
 KuaishouHandler.register(r"https://live\.kuaishou\.com/")
+KuaishouHandler.register(r"https://live\.kuaishou\.cn/")
+KuaishouHandler.register(r"https://live\.kuaishou\.com/")
+KuaishouHandler.register(r"https://live\.kuaishou\.cn/")
+KuaishouHandler.register(r"live\.kuaishou\.com/")
+KuaishouHandler.register(r"live\.kuaishou\.cn/")
 HuyaHandler.register(r"https://.*\.huya\.com/")
 DouyuHandler.register(r"https://.*\.douyu\.com/")
 YYHandler.register(r"https://.*\.yy\.com/")

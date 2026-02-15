@@ -6,9 +6,11 @@
 
 import asyncio
 import os
+import httpx
 from typing import List, Dict, Optional, Callable
 from ...models.download.download_task_model import DownloadTask, DownloadStatus
 from .ytdlp_wrapper import YtdlpWrapper
+from .short_video_api import DouyinVideoAPI, KuaishouVideoAPI
 from ...utils.logger import logger
 
 
@@ -38,6 +40,10 @@ class VideoDownloader:
         self.failed_downloads: List[DownloadTask] = []
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._cancel_flags: Dict[str, bool] = {}
+
+        # 初始化原生 API 客户端
+        self.douyin_api = DouyinVideoAPI()
+        self.kuaishou_api = KuaishouVideoAPI()
 
     async def add_download(
         self,
@@ -85,6 +91,84 @@ class VideoDownloader:
         logger.info(f"Download task added: {task.task_id} - {task.title}")
         return task
 
+    def _should_use_native_api(self, url: str) -> bool:
+        """
+        判断是否应该使用原生 API
+
+        Args:
+            url: 视频 URL
+
+        Returns:
+            是否使用原生 API
+        """
+        url_lower = url.lower()
+        # 抖音和快手使用原生 API
+        return 'douyin.com' in url_lower or 'kuaishou.com' in url_lower
+
+    async def _get_video_info_native(self, url: str) -> Optional[Dict]:
+        """
+        使用原生 API 获取视频信息
+
+        Args:
+            url: 视频 URL
+
+        Returns:
+            视频信息字典，如果失败返回 None
+        """
+        try:
+            if 'douyin.com' in url.lower():
+                return await self.douyin_api.get_video_info(url)
+            elif 'kuaishou.com' in url.lower():
+                return await self.kuaishou_api.get_video_info(url)
+            else:
+                return None
+        except Exception as e:
+            logger.warning(f"Native API get_video_info failed: {e}")
+            return None
+
+    async def _download_video_native(
+        self,
+        video_url: str,
+        output_path: str,
+        progress_callback: Optional[Callable] = None
+    ) -> str:
+        """
+        使用原生 API 下载视频
+
+        Args:
+            video_url: 视频 URL
+            output_path: 输出路径
+            progress_callback: 进度回调
+
+        Returns:
+            下载的文件路径
+        """
+        # 下载视频文件
+        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
+            async with client.stream("GET", video_url) as response:
+                response.raise_for_status()
+
+                # 获取文件大小
+                total_size = int(response.headers.get('content-length', 0))
+
+                # 下载文件
+                downloaded = 0
+                with open(output_path, 'wb') as f:
+                    async for chunk in response.aiter_bytes(chunk_size=8192):
+                        f.write(chunk)
+                        downloaded += len(chunk)
+
+                        # 报告进度
+                        if total_size > 0 and progress_callback:
+                            progress = {
+                                'downloaded_bytes': downloaded,
+                                'total_bytes': total_size,
+                                'progress': (downloaded / total_size) * 100,
+                            }
+                            progress_callback('progress', progress)
+
+        return output_path
+
     async def _process_download(
         self,
         task: DownloadTask,
@@ -125,33 +209,79 @@ class VideoDownloader:
                 # 开始下载
                 task.start()
 
-                # 创建 yt-dlp 包装器
-                wrapper = YtdlpWrapper(
-                    output_dir=task.output_dir,
-                    quality=task.quality,
-                    progress_hook=progress_wrapper,
-                )
+                # 判断使用哪种下载方式
+                use_native_api = self._should_use_native_api(task.url)
 
                 # 先获取视频信息（更新标题等）
-                try:
-                    info = await wrapper.get_video_info(task.url)
-                    if info.get('title'):
-                        task.title = info['title']
-                    if info.get('uploader'):
-                        task.platform = task.platform or info['uploader']
-                    if info.get('thumbnail'):
-                        task.thumbnail = info['thumbnail']
-                except Exception as e:
-                    logger.warning(f"Failed to get video info, continuing: {e}")
+                if use_native_api:
+                    # 使用原生 API 获取视频信息
+                    try:
+                        info = await self._get_video_info_native(task.url)
+                        if info:
+                            if info.get('title'):
+                                task.title = info['title']
+                            if info.get('author', {}).get('nickname'):
+                                task.platform = task.platform or info['author']['nickname']
+                            if info.get('cover'):
+                                task.thumbnail = info['cover']
+                            logger.info(f"Native API got video info: {task.title}")
+                    except Exception as e:
+                        logger.warning(f"Native API get_video_info failed: {e}")
+                else:
+                    # 使用 yt-dlp 获取视频信息
+                    wrapper = YtdlpWrapper(
+                        output_dir=task.output_dir,
+                        quality=task.quality,
+                        progress_hook=progress_wrapper,
+                    )
+                    try:
+                        info = await wrapper.get_video_info(task.url)
+                        if info.get('title'):
+                            task.title = info['title']
+                        if info.get('uploader'):
+                            task.platform = task.platform or info['uploader']
+                        if info.get('thumbnail'):
+                            task.thumbnail = info['thumbnail']
+                    except Exception as e:
+                        logger.warning(f"yt-dlp get_video_info failed: {e}")
 
                 # 执行下载
-                result = await wrapper.download(task.url)
+                if use_native_api:
+                    # 使用原生 API 下载
+                    info = await self._get_video_info_native(task.url)
+                    if info and info.get('video_url'):
+                        # 生成文件名
+                        filename = self._generate_filename(info)
+                        output_path = os.path.join(task.output_dir, filename)
 
-                # 完成
-                task.complete(result.get('filepath', ''))
-                self.completed_downloads.append(task)
+                        # 下载视频
+                        await self._download_video_native(
+                            info['video_url'],
+                            output_path,
+                            lambda status, data: progress_wrapper(status, data)
+                        )
 
-                logger.success(f"Download completed: {task.title}")
+                        # 完成
+                        task.complete(output_path)
+                        self.completed_downloads.append(task)
+                        logger.success(f"Download completed (native API): {task.title}")
+                    else:
+                        raise ValueError("无法获取视频下载链接")
+                else:
+                    # 使用 yt-dlp 下载
+                    wrapper = YtdlpWrapper(
+                        output_dir=task.output_dir,
+                        quality=task.quality,
+                        progress_hook=progress_wrapper,
+                    )
+
+                    # 执行下载
+                    result = await wrapper.download(task.url)
+
+                    # 完成
+                    task.complete(result.get('filepath', ''))
+                    self.completed_downloads.append(task)
+                    logger.success(f"Download completed (yt-dlp): {task.title}")
 
             except Exception as e:
                 error_msg = str(e)
@@ -162,6 +292,34 @@ class VideoDownloader:
             finally:
                 # 从活跃下载中移除
                 self.active_downloads.pop(task.task_id, None)
+
+    def _generate_filename(self, video_info: Dict) -> str:
+        """
+        生成安全的文件名
+
+        Args:
+            video_info: 视频信息字典
+
+        Returns:
+            文件名（不含扩展名）
+        """
+        # 获取标题
+        title = video_info.get('title', 'video')
+
+        # 清理文件名：移除非法字符
+        import re
+        title = re.sub(r'[<>:"/\\|?*]', '', title)
+        title = title.strip()
+
+        # 限制长度
+        if len(title) > 100:
+            title = title[:100]
+
+        # 如果标题为空，使用默认名称
+        if not title:
+            title = f"video_{video_info.get('aweme_id', video_info.get('video_id', 'unknown'))}"
+
+        return title
 
     async def cancel_download(self, task_id: str) -> bool:
         """

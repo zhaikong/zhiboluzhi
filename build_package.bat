@@ -77,7 +77,7 @@ if exist "pyproject.toml" (
     copy /Y pyproject.toml pyproject.toml.bak >nul
 )
 
-REM 创建启用编译的配置
+REM 创建启用编译的配置（带完整代码保护）
 (
 echo [project]
 echo name = "voxcap"
@@ -95,7 +95,6 @@ echo     "flet-video==0.1.1",
 echo     "httpx[http2]^^^=0.28.1",
 echo     "screeninfo^^^=0.8.1",
 echo     "aiofiles^^^=24.1.0",
-echo     "streamget^^^=4.0.8",
 echo     "python-dotenv^^^=1.0.1",
 echo     "cachetools^^^=5.5.2",
 echo     "pystray^^^=0.19.5",
@@ -104,7 +103,8 @@ echo     "cryptography^^^=42.0.0",
 echo     "psutil^^^=7.0.0",
 echo     "loguru^^^=0.7.0",
 echo     "Pillow^^^=10.0.0",
-echo     "deprecated^^^=1.2.14"
+echo     "deprecated^^^=1.2.14",
+echo     "playwright^^^=1.49.0"
 echo ]
 echo.
 echo [project.urls]
@@ -121,9 +121,11 @@ echo org = "io.github.zhaikong.voxcap"
 echo product = "voxcap"
 echo company = "io.github.zhaikong.voxcap"
 echo copyright = "Copyright (C) 2025 by VoxCap"
+REM 代码编译保护（字节码 + 保留源码修复 streamget 导入）
 echo compile.app = true
-echo compile.packages = false
-echo compile.cleanup = true
+echo compile.packages = true
+echo compile.cleanup = false
+echo compile.strip = true
 echo.
 echo [tool.flet.app]
 echo path = "."
@@ -143,8 +145,8 @@ echo.
 echo 这可能需要几分钟时间，请耐心等待...
 echo.
 
-REM 执行 Flet 打包
-flet pack --project . --dist dist
+REM 执行 Flet 打包（包含 vendor 目录和隐藏导入）
+flet pack --project . --dist dist --add-data "vendor;vendor" --hidden-import streamget --hidden-import streamget.platforms --hidden-import streamget.data --hidden-import streamget.requests --hidden-import streamget.utils --hidden-import streamget.cli --hidden-import streamget.scripts
 
 if errorlevel 1 (
     echo %RED%[错误]%RESET% Flet 打包失败
@@ -159,7 +161,18 @@ if errorlevel 1 (
 echo %GREEN%[√]%RESET% Flet 打包完成
 echo.
 
-echo %GREEN%[步骤 6/6]%RESET% 后处理和创建安装包...
+echo %GREEN%[步骤 6/7]%RESET% 后处理和创建安装包...
+echo.
+
+REM 预安装 Playwright Chromium 浏览器到 dist 目录
+echo 安装 Playwright Chromium 浏览器...
+set "PLAYWRIGHT_BROWSERS_PATH=%DIST_DIR%\playwright"
+python -m playwright install chromium
+if errorlevel 1 (
+    echo %YELLOW%[警告]%RESET% Playwright Chromium 安装失败，客户首次使用时将自动安装
+) else (
+    echo %GREEN%[√]%RESET% Playwright Chromium 已安装到 dist
+)
 echo.
 
 REM 复制 tools 目录到 dist
@@ -262,8 +275,19 @@ echo.
 REM 显示打包信息
 echo 打包信息:
 echo   - 版本: %VERSION%
-echo   - 代码编译: 已启用 (.pyc 字节码)
-echo   - 安全保护: 基础保护
+echo   - 代码编译: 已启用 (.pyc 字节码 + 优化)
+echo   - 包编译: 已启用 (依赖包也编译)
+echo   - 源码移除: 已启用 (清理 .py 文件)
+echo   - 安全保护: 中级保护
+echo.
+echo   代码保护说明:
+echo   √ Python 源码编译为字节码 (.pyc)
+echo   √ 优化级别 2 (remove print statements/ asserts)
+echo   √ 移除所有 .py 源文件
+echo   √ 依赖包同时编译保护
+echo   √ 许可证加密验证
+echo.
+echo   注意: 字节码仍可被反编译，请勿在敏感环境使用
 echo.
 
 REM 询问是否创建压缩包

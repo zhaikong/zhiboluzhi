@@ -203,7 +203,8 @@ class TranscriptsPage(PageBase):
             created = datetime.fromisoformat(created_at)
             now = datetime.now()
             return created.date() == now.date()
-        except:
+        except Exception as e:
+            logger.error(f"Error parsing date: {e}")
             return False
 
     def _format_duration(self, seconds: float) -> str:

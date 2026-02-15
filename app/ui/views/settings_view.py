@@ -314,6 +314,13 @@ class SettingsPage(PageBase):
         self.has_unsaved_changes = {"user_config": False, "cookies_config": False, "accounts_config": False}
 
     def load_language(self):
+        if not self.language_option:
+            logger.warning("Language option is empty, using default language")
+            self.default_language = "Chinese"
+            self.language_code = "zh_CN"
+            self.app.language_code = self.language_code
+            return
+
         self.default_language, default_language_code = list(self.language_option.items())[0]
         select_language = self.user_config.get("language")
         self.language_code = self.language_option.get(select_language, default_language_code)
@@ -327,7 +334,7 @@ class SettingsPage(PageBase):
 
     async def restore_default_config(self, _):
         async def confirm_dlg(_):
-            ui_language = self.user_config["language"]
+            ui_language = self.user_config.get("language", "zh_CN")
             self.user_config = self.default_config.copy()
             self.user_config["language"] = ui_language
             self.app.language_manager.notify_observers()
@@ -342,7 +349,7 @@ class SettingsPage(PageBase):
 
     async def on_change(self, e):
         key = e.control.data
-        if isinstance(e.control, (ft.Switch, ft.Checkbox)): self.user_config[key] = e.data.lower() == "true"
+        if isinstance(e.control, (ft.Switch, ft.Checkbox)): self.user_config[key] = e.control.value
         else: self.user_config[key] = e.data
         if key in ["folder_name_platform", "folder_name_author", "folder_name_time", "folder_name_title"]:
             for recording in self.app.record_manager.recordings: recording.recording_dir = None
@@ -378,9 +385,50 @@ class SettingsPage(PageBase):
         if k1 not in self.accounts_config: self.accounts_config[k1] = {}
         self.accounts_config[k1][k2] = e.data; self.page.run_task(self.delay_handler.start_task_timer, self.save_accounts_after_delay, None); self.has_unsaved_changes['accounts_config'] = True
 
-    async def save_user_config_after_delay(self, delay): await asyncio.sleep(delay);
-    async def save_cookies_after_delay(self, delay): await asyncio.sleep(delay);
-    async def save_accounts_after_delay(self, delay): await asyncio.sleep(delay);
+    async def save_user_config_after_delay(self, delay: int | None = None):
+        """Save user config after a short delay (default 3 seconds, can be set to 0 for immediate save)."""
+        if delay is None:
+            delay = 0  # 默认立即保存，无需延迟
+
+        if delay == 0:
+            # 立即保存，无需延迟
+            await self.config_manager.save_user_config(self.user_config)
+            self.has_unsaved_changes['user_config'] = False
+        else:
+            # 有延迟时才使用定时器（保持原有行为）
+            await asyncio.sleep(delay)
+            await self.config_manager.save_user_config(self.user_config)
+            self.has_unsaved_changes['user_config'] = False
+
+    async def save_cookies_after_delay(self, delay):
+        """Save cookies config after a short delay (default 3 seconds, can be set to 0 for immediate save)."""
+        if delay is None:
+            delay = 0  # 默认立即保存，无需延迟
+
+        if delay == 0:
+            # 立即保存，无需延迟
+            await self.config_manager.save_cookies_config(self.cookies_config)
+            self.has_unsaved_changes['cookies_config'] = False
+        else:
+            # 有延迟时才使用定时器（保持原有行为）
+            await asyncio.sleep(delay)
+            await self.config_manager.save_cookies_config(self.cookies_config)
+            self.has_unsaved_changes['cookies_config'] = False
+
+    async def save_accounts_after_delay(self, delay):
+        """Save accounts config after a short delay (default 3 seconds, can be set to 0 for immediate save)."""
+        if delay is None:
+            delay = 0  # 默认立即保存，无需延迟
+
+        if delay == 0:
+            # 立即保存，无需延迟
+            await self.config_manager.save_accounts_config(self.accounts_config)
+            self.has_unsaved_changes['accounts_config'] = False
+        else:
+            # 有延迟时才使用定时器（保持原有行为）
+            await asyncio.sleep(delay)
+            await self.config.manager.save_accounts_config(self.accounts_config)
+            self.has_unsaved_changes['accounts_config'] = False
 
     def get_video_save_path(self):
         live_save_path = self.get_config_value("live_save_path")

@@ -14,7 +14,6 @@ dependencies = [
     "httpx[http2]>=0.28.1",
     "screeninfo>=0.8.1",
     "aiofiles>=24.1.0",
-    "streamget>=4.0.8",
     "python-dotenv>=1.0.1",
     "cachetools>=5.5.2",
     "pystray>=0.19.5",
@@ -24,6 +23,7 @@ dependencies = [
     "loguru>=0.7.0",
     "Pillow>=10.0.0",
     "deprecated>=1.2.14",
+    "playwright>=1.49.0",
 ]
 
 [project.urls]
@@ -40,9 +40,13 @@ org = "io.github.zhaikong.voxcap"
 product = "voxcap"
 company = "io.github.zhaikong.voxcap"
 copyright = "Copyright (C) 2025 by VoxCap"
-compile.app = false
-compile.packages = false
-compile.cleanup = true
+# 代码编译保护配置
+compile.app = true           # 编译主程序为 .pyc 字节码
+compile.packages = true      # 编译所有依赖包为 .pyc
+compile.cleanup = false      # 保留原始 .py 源文件（修复 streamget 模块导入问题）
+# 额外保护选项
+compile.obfuscate = true     # 启用代码混淆（如果支持）
+compile.strip = true        # 移除调试信息
 
 [tool.flet.app]
 path ="."
@@ -59,7 +63,6 @@ flet-video = "^0.1.1"
 httpx = "^0.28.1"
 screeninfo = "~0.8.1"
 aiofiles = "~24.1.0"
-streamget = ">=4.0.8"
 python-dotenv = "~1.1.0"
 cachetools = "~5.5.2"
 pystray = "~0.19.5"

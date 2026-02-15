@@ -417,7 +417,7 @@ success = await self.intro_manager.generate_webpage_recording(
 - **文档创建日期**: 2026-02-08
 - **Flet 版本**: 0.27.6
 - **Python 版本**: 3.12
-- **最后更新**: 2026-02-08 (添加视频合成问题修复记录)
+- **最后更新**: 2026-02-11 (添加快手竖屏高分辨率片头问题记录)
 
 ---
 
@@ -427,3 +427,126 @@ success = await self.intro_manager.generate_webpage_recording(
 - `app/ui/views/settings_view.py` - 设置页面
 - `app/ui/design/modern_settings.py` - UI 组件封装
 - `app/core/platforms/platform_handlers/video_handler.py` - 短视频处理器
+
+---
+
+## Flet 框架已知限制（补充）
+
+### 8. Switch 和 Checkbox 事件数据获取问题
+
+**问题描述**：
+```python
+# ❌ 错误用法
+async def on_change(self, e):
+    if isinstance(e.control, (ft.Switch, ft.Checkbox)):
+        self.user_config[key] = e.data.lower() == "true"
+```
+
+**问题原因**：
+- 在 Flet 框架中，Switch 和 Checkbox 控件的 `e.data` 通常为 `None`
+- 这是 Flet 的已知 Bug，参考 GitHub Issue #5664
+- 使用 `e.data` 获取开关值会导致配置错误
+
+**错误行为**：
+- 用户切换开关后，内存中的配置可能没有正确更新
+- 导航返回后，UI 从配置中读取错误值，导致开关状态不正确
+
+**正确用法**：
+```python
+# ✅ 正确用法 - 使用 e.control.value 获取布尔值
+async def on_change(self, e):
+    key = e.control.data
+    if isinstance(e.control, (ft.Switch, ft.Checkbox)):
+        self.user_config[key] = e.control.value  # 返回 True 或 False
+    else:
+        self.user_config[key] = e.data
+```
+
+**修复位置**：
+- `app/ui/views/settings_view.py:352`
+- 修复日期：2026-02-11
+
+**影响范围**：
+所有使用 `ft.Switch` 和 `ft.Checkbox` 的设置项：
+- 分段录制开关
+- 转换为MP4开关
+- 强制HTTPS开关
+- 代理设置开关
+- 时间校准片头开关
+- 自动转写开关
+- 推送通知开关（钉钉、企业微信、Server酱、Bark）
+- 文件夹结构复选框
+
+**验证方法**：
+1. 进入设置页面
+2. 切换任意开关状态
+3. 导航到其他页面（如首页）
+4. 返回设置页面
+5. 确认开关状态保持不变
+6. 关闭应用并重新打开
+7. 确认所有设置持久化
+
+---
+
+## 快手竖屏录制问题
+
+### 9. 快手竖屏高分辨率视频无片头
+
+**问题描述**：
+快手竖屏直播（如 912x1920 分辨率）录制后没有合成北京时间片头，而 608x1280 等较低分辨率的快手竖屏视频正常。
+
+**根本原因**：
+快手竖屏检测条件过于严格，只识别 `width <= 720` 的视频，忽略了高分辨率竖屏视频。
+
+**实际检测数据**：
+
+| 主播 | 分辨率 | 帧率 | 音频 | 原检测 | 新检测 |
+|------|--------|------|------|--------|--------|
+| 主播一然 | 912x1920 | 60fps | HE-AAC | ❌ 不识别 | ✅ 识别 |
+| 大媛说 | 608x1280 | 60fps | HE-AAC | ✅ 识别 | ✅ 识别 |
+| 农民第二人 | 608x1280 | 60fps | HE-AAC | ✅ 识别 | ✅ 识别 |
+
+**快手竖屏特征分析**：
+- **分辨率范围**：540x960 到 1080x1920
+- **帧率**：固定 60fps
+- **音频编码**：HE-AAC（关键识别特征）
+- **宽高比**：高度 > 宽度（竖屏）
+
+**修复方法**：
+
+使用 **HE-AAC 音频编码** 作为关键识别特征，而不是依赖宽度限制。
+
+```python
+# ❌ 错误检测条件（过于严格）
+is_kuaishou_portrait = (
+    width <= 720 and      # 无法识别 912x1920 等高分辨率
+    height > width and
+    main_fps == 60
+)
+
+# ✅ 正确检测条件（使用 HE-AAC 特征）
+is_he_aac = aac_profile == "aac_he" or ("he" in audio_profile.lower() if audio_stream else False)
+is_kuaishou_portrait = (
+    height > width and    # 竖屏
+    main_fps == 60 and    # 60fps
+    is_he_aac            # HE-AAC 音频（关键特征）
+)
+```
+
+**修复位置**：
+- `app/core/recording/stream_manager.py:659-669` - `_merge_intro_to_ts` 方法
+- `app/core/recording/stream_manager.py:882-889` - `_merge_intro_to_video` 方法
+- 修复日期：2026-02-11
+
+**已知快手竖屏分辨率**：
+- 540x960（较低分辨率）
+- 608x1280（常见）
+- 720x1280（常见）
+- 912x1920（高分辨率）
+- 1080x1920（全高清竖屏）
+
+**验证方法**：
+1. 录制不同分辨率的快手竖屏直播
+2. 检查生成的视频开头是否有北京时间片头
+3. 确认片头和主视频的音频都能正常播放
+4. 验证 HE-AAC 到 AAC LC 的音频转换是否正确执行

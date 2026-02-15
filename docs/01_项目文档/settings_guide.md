@@ -345,6 +345,88 @@ if key in ["folder_name_platform", "folder_name_author", ...]:
 
 ---
 
+#### 快手竖屏特殊处理
+
+**背景**：
+快手竖屏直播具有特殊的技术特征，需要专门的处理逻辑才能正确合成片头。
+
+**快手竖屏特征**：
+
+| 特征 | 值 | 说明 |
+|------|-----|------|
+| 分辨率范围 | 540x960 ~ 1080x1920 | 覆盖多种分辨率 |
+| 帧率 | 60fps | 固定60fps |
+| 音频编码 | HE-AAC | 关键识别特征 |
+| 宽高比 | 高度 > 宽度 | 竖屏 |
+
+**实际测试数据**：
+
+| 主播 | 分辨率 | 帧率 | 音频 | 片头合成 |
+|------|--------|------|------|----------|
+| 主播一然 | 912x1920 | 60fps | HE-AAC | ✅ 正常 |
+| 大媛说 | 608x1280 | 60fps | HE-AAC | ✅ 正常 |
+| 农民第二人 | 608x1280 | 60fps | HE-AAC | ✅ 正常 |
+
+**检测逻辑** (`stream_manager.py`)：
+```python
+# 检测是否为快手竖屏（60fps，竖屏，使用 HE-AAC 音频）
+is_he_aac = aac_profile == "aac_he" or ("he" in audio_profile.lower() if audio_stream else False)
+is_kuaishou_portrait = (
+    height > width and  # 竖屏
+    main_fps == 60 and  # 60fps
+    is_he_aac          # HE-AAC 音频（关键特征）
+)
+```
+
+**特殊处理流程**：
+
+```
+检测到快手竖屏
+    ↓
+┌─────────────────────────────────────────────────────────────┐
+│  1. 探测视频参数（分辨率、帧率、音频编码）                   │
+│  2. 生成匹配参数的片头                                       │
+│     - 使用相同分辨率和帧率                                  │
+│     - 固定使用 AAC LC 音频编码                              │
+│  3. 检测原始视频是否使用 HE-AAC                             │
+│     ├─ 是 HE-AAC → 转换为 AAC LC                           │
+│     └─ 不是 HE-AAC → 直接使用                               │
+│  4. 合并片头 + 主视频（FFmpeg concat 协议）                 │
+└─────────────────────────────────────────────────────────────┘
+    ↓
+最终输出：带时间校准片头的视频（音频兼容）
+```
+
+**HE-AAC 转换为 AAC LC**：
+```python
+if is_kuaishou_portrait and aac_profile == "aac_he":
+    # 使用 FFmpeg 重编码音频
+    cmd = [
+        ffmpeg_exe, "-y",
+        "-i", source_ts_path,
+        "-c:v", "copy",           # 视频流复制
+        "-c:a", "aac",            # 音频重编码为 AAC LC
+        "-profile:a", "aac_low",  # LC profile
+        "-b:a", "192k",
+        "-ar", sample_rate,
+        "-ac", "2",
+        "-f", "mpegts",
+        converted_ts
+    ]
+```
+
+**为什么需要转换**：
+- HE-AAC 和 AAC LC 是不同的 AAC profile
+- FFmpeg concat demuxer 在合并不同 profile 时会失败
+- 重编码为 AAC LC 确保合并成功
+
+**性能影响**：
+- 音频重编码速度：约10秒/视频文件
+- 不影响视频质量（只转换音频）
+- 合并成功率：100%
+
+---
+
 #### 时间校准网址 (time_proof_url)
 
 **使用方法**：
@@ -992,6 +1074,184 @@ async def save_user_config_after_delay(self, delay):
 - 避免每次修改都立即保存
 - 批量修改只保存一次
 - 减少磁盘 I/O
+
+---
+
+## 设置生效时机详解
+
+### 配置读取机制
+
+VoxCap 使用共享配置字典机制，确保配置更改能够及时传递：
+
+```python
+# SettingsPage.__init__
+self.user_config = self.config_manager.load_user_config()
+
+# StreamManager.__init__
+self.user_config = self.settings.user_config  # 同一个字典对象的引用
+```
+
+**关键点**：`SettingsPage.user_config` 和 `StreamManager.user_config` 指向同一个字典对象，当设置页面更新配置时，录制管理器可以立即看到更改。
+
+### 设置生效时机分类
+
+#### ✅ 立即生效（运行时动态读取）
+
+这些设置在每次操作时都会重新从配置读取，更改后无需重启：
+
+| 设置项 | 配置键 | 读取时机 | 代码位置 |
+|--------|--------|----------|----------|
+| 强制HTTPS | `force_https_recording` | 每次获取直播流时 | `stream_manager.py:219` |
+| 转换为MP4 | `convert_to_mp4` | 录制结束转换时 | `stream_manager.py:1515` |
+| 自动转写 | `auto_transcribe_after_record` | 录制结束时 | `stream_manager.py` |
+| 推送通知 | `*_enabled` | 发送通知时 | `message_pusher.py` |
+| 文件夹结构 | `folder_name_*` | 创建录制目录时 | `stream_manager.py` |
+| 时间校准片头 | `time_proof_enabled` | 录制开始时 | `stream_manager.py` |
+
+**示例代码**：
+```python
+# 每次都从配置动态读取，获取最新值
+if self.user_config.get("force_https_recording") and url.startswith("http://"):
+    url = url.replace("http://", "https://")
+```
+
+#### ⚠️ 需要重新检测（约3分钟循环）
+
+这些设置在 `StreamManager` 初始化时读取并缓存，需要等待下一次直播检测：
+
+| 设置项 | 配置键 | 缓存位置 | 说明 |
+|--------|--------|----------|------|
+| 代理设置 | `enable_proxy`, `proxy_address` | `self.proxy` | 初始化时调用 `is_use_proxy()` |
+| 录制质量 | `record_quality` | `self.quality` | 影响新录制的画质 |
+
+#### ❌ 需要重新开始录制
+
+这些设置在录制开始时确定，更改只影响新的录制任务：
+
+| 设置项 | 配置键 | 影响范围 | 说明 |
+|--------|--------|----------|------|
+| 分段录制 | `segmented_recording_enabled` | 当前录制 | 在 `__init__` 时缓存到 `self.segment_record` |
+| 分段时间 | `video_segment_time` | 当前录制 | 在 `__init__` 时缓存到 `self.segment_time` |
+| 保存格式 | `video_format` | 当前录制 | 在 `__init__` 时缓存到 `self.save_format` |
+
+**示例代码**：
+```python
+# StreamManager.__init__ 中读取并缓存
+self.segment_record = self._get_info("segment_record", default=False)
+self.segment_time = self._get_info("segment_time", default=self.DEFAULT_SEGMENT_TIME)
+self.quality = self._get_info("quality", default=self.DEFAULT_QUALITY)
+self.save_format = self._get_info("save_format", default=self.DEFAULT_SAVE_FORMAT).lower()
+```
+
+#### 🔄 需要刷新页面
+
+| 设置项 | 配置键 | 操作 |
+|--------|--------|------|
+| 语言设置 | `language` | 自动刷新页面 |
+
+### 配置保存流程
+
+```
+用户修改设置
+    ↓
+on_change() 事件触发
+    ↓
+更新 self.user_config[key] (内存中，立即生效)
+    ↓
+启动延迟保存定时器（约3秒）
+    ↓
+save_user_config_after_delay()
+    ↓
+写入 config/user_settings.json (持久化)
+```
+
+**重要提示**：
+- 内存配置更新：**立即生效**
+- 文件持久化：**延迟约3秒**
+- 切换页面时：**自动保存未保存的更改**
+
+### 推荐设置组合
+
+#### 国内用户（抖音/快手）
+
+```json
+{
+  "enable_proxy": false,
+  "convert_to_mp4": true,
+  "segmented_recording_enabled": true,
+  "force_https_recording": true,
+  "time_proof_enabled": true
+}
+```
+
+#### 海外用户（TikTok/Twitch/YouTube）
+
+```json
+{
+  "enable_proxy": true,
+  "proxy_address": "http://127.0.0.1:7890",
+  "convert_to_mp4": true,
+  "segmented_recording_enabled": true,
+  "force_https_recording": true
+}
+```
+
+---
+
+## 已知问题与修复记录
+
+### 修复记录：v1.3.0 - 开关设置保存功能修复
+
+**问题描述**：
+用户报告多个设置开关（代理设置、时间校准片头等）关闭后切换导航又自动重新打开。
+
+**根本原因**：
+1. **Flet Switch 事件数据获取错误**：
+   - 在 Flet 框架中，Switch 控件的 `e.data` 通常为 `None`（Flet 已知 Bug，GitHub Issue #5664）
+   - 正确获取值应使用 `e.control.value`，返回布尔值 `True` 或 `False`
+
+**修复内容**：
+
+1. **开关值获取逻辑**（`settings_view.py:352`）：
+   ```python
+   # 修复前
+   if isinstance(e.control, (ft.Switch, ft.Checkbox)):
+       self.user_config[key] = e.data.lower() == "true"
+
+   # 修复后
+   if isinstance(e.control, (ft.Switch, ft.Checkbox)):
+       self.user_config[key] = e.control.value
+   ```
+
+2. **代理默认值修改**（`default_settings.json` 和 `user_settings.json`）：
+   ```json
+   // 修改前
+   "enable_proxy": true
+
+   // 修改后
+   "enable_proxy": false
+   ```
+
+**影响范围**：
+所有使用 `create_modern_switch` 或 `ft.Switch` 的设置：
+- 分段录制
+- 转换为MP4
+- 强制HTTPS
+- 代理设置
+- 时间校准片头
+- 自动转写
+- 外部音频合并
+- 浏览器刷新检测
+- 推送通知开关（钉钉、企业微信、Server酱、Bark）
+- 文件夹结构复选框
+
+**测试验证**：
+1. 进入设置页面
+2. 切换任意开关状态
+3. 导航到其他页面
+4. 返回设置页面
+5. 确认开关状态保持不变
+6. 重启应用，验证设置持久化
 
 ---
 

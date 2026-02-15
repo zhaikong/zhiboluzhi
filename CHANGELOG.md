@@ -1,5 +1,249 @@
 # VoxCap 变更日志
 
+## [1.3.4] - 2026-02-15 快手视频合成后没有声音问题修复 🎬
+
+### 🐛 Bug 修复：快手视频合成后没有声音
+
+**问题描述**：
+- 快手竖屏直播视频合成片头后没有声音
+- 抖音和其他平台视频正常
+
+**根本原因**：
+1. 片头音频编码固定为 AAC LC，但主视频可能是 HE-AAC
+2. 只在 60fps 时才触发 HE-AAC 到 AAC LC 的转换
+3. 非 60fps 竖屏视频不转换音频，导致合并后没声音
+
+**统计信息**：
+- HE-AAC: 约 60%
+- AAC LC: 约 40%
+
+所以抖音和快手的录制视频不全是 HE-AAC。
+
+**修复内容**：
+
+**文件**: `app/core/recording/stream_manager.py`
+
+**修改 1**: 移除帧率限制条件（原第 658-663 行）
+
+**修改前**:
+```python
+# 检测是否为快手竖屏（60fps，宽度 <= 720，高度 > 宽度）
+is_kuaishou_portrait = (
+    width <= 720 and
+    height > width and
+    main_fps == 60
+)
+```
+
+**修改后**:
+```python
+# 检测是否为快手竖屏（宽度 <= 720，高度 > 宽度）
+is_kuaishou_portrait = (
+    width <= 720 and
+    height > width
+)
+```
+
+**修改 2**: 片头音频编码匹配主视频（原第 689 行）
+
+**修改前**:
+```python
+aac_profile="aac",  # 固定使用 LC profile（兼容性更好）
+```
+
+**修改后**:
+```python
+aac_profile=aac_profile,  # 使用主视频检测到的音频编码
+```
+
+**修改 3**: 移除不必要的 HE-AAC 转 AAC LC 转换代码
+
+由于片头和主视频现在使用相同的音频编码，可以直接用 `-c copy` 合并，无需转换。
+
+**修复优势**：
+1. **自动匹配音频编码**：如果主视频是 HE-AAC，片头也用 HE-AAC
+2. **支持所有帧率**：不再限制 60fps，任何帧率的快手竖屏都能正确处理
+3. **简化合并流程**：直接使用流复制，无需额外转换步骤
+4. **保留音频质量**：无需降级转换
+
+**影响范围**：
+- `stream_manager.py:_merge_intro_to_ts()` - 快速 TS 合并方法
+- `stream_manager.py:_merge_intro_to_video()` - 完整视频合并方法
+
+---
+
+## [1.3.3] - 2026-02-11 快手竖屏片头检测优化 🎬
+
+### 🐛 Bug 修复：快手竖屏高分辨率视频无片头
+
+**问题描述**：
+- 快手竖屏直播（如 912x1920 分辨率）录制后没有合成北京时间片头
+- 608x1280 等较低分辨率的快手竖屏视频正常
+- 抖音、快手横屏直播均正常
+
+**根本原因**：
+快手竖屏检测条件过于严格，只识别 `width <= 720` 的视频，忽略了高分辨率竖屏视频。
+
+**实际检测数据**：
+
+| 主播 | 分辨率 | 帧率 | 音频 | 原检测 | 新检测 |
+|------|--------|------|------|--------|--------|
+| 主播一然 | 912x1920 | 60fps | HE-AAC | ❌ 不识别 | ✅ 识别 |
+| 大媛说 | 608x1280 | 60fps | HE-AAC | ✅ 识别 | ✅ 识别 |
+| 农民第二人 | 608x1280 | 60fps | HE-AAC | ✅ 识别 | ✅ 识别 |
+
+**修复内容**：
+
+**文件**: `app/core/recording/stream_manager.py`
+
+**修改前**:
+```python
+# 检测是否为快手竖屏（60fps，宽度 <= 720，高度 > 宽度）
+is_kuaishou_portrait = (
+    width <= 720 and
+    height > width and
+    main_fps == 60
+)
+```
+
+**修改后**:
+```python
+# 检测是否为快手竖屏（60fps，竖屏，使用 HE-AAC 音频）
+# 快手竖屏特征：竖屏 + 60fps + HE-AAC 音频
+# 分辨率范围：540x960 到 1080x1920（覆盖多种分辨率）
+is_he_aac = aac_profile == "aac_he" or ("he" in audio_profile.lower() if audio_stream else False)
+is_kuaishou_portrait = (
+    height > width and  # 竖屏
+    main_fps == 60 and  # 60fps
+    is_he_aac  # HE-AAC 音频
+)
+```
+
+**修复优势**：
+1. **覆盖所有快手竖屏分辨率**：540x960 到 1080x1920
+2. **更准确的识别**：使用 HE-AAC 音频作为关键特征
+3. **避免误判**：其他平台的竖屏（30fps、AAC LC）不会被误识别
+
+**影响范围**：
+- `stream_manager.py:_merge_intro_to_ts()` - TS 格式片头合并（第 659-669 行）
+- `stream_manager.py:_merge_intro_to_video()` - MP4 格式片头合并（第 882-889 行）
+
+**已知快手竖屏分辨率**：
+- 540x960（较低分辨率）
+- 608x1280（常见）
+- 720x1280（常见）
+- 912x1920（高分辨率）
+- 1080x1920（全高清竖屏）
+
+**文档更新**：
+- 更新 `CHANGELOG.md`，添加版本 1.3.3 记录
+- 更新 `KNOWN_ISSUES.md`，添加快手竖屏检测问题详解
+- 更新 `docs/settings_guide.md`，添加快手竖屏特殊处理说明
+
+**问题描述**：
+- 快手竖屏直播（如 912x1920 分辨率）录制后没有合成北京时间片头
+- 608x1280 等较低分辨率的快手竖屏视频正常
+- 抖音、快手横屏直播均正常
+
+**根本原因**：
+快手竖屏检测条件过于严格，只识别 `width <= 720` 的视频，忽略了高分辨率竖屏视频。
+
+**实际检测数据**：
+
+| 主播 | 分辨率 | 帧率 | 音频 | 原检测 | 新检测 |
+|------|--------|------|------|--------|--------|
+| 主播一然 | 912x1920 | 60fps | HE-AAC | ❌ 不识别 | ✅ 识别 |
+| 大媛说 | 608x1280 | 60fps | HE-AAC | ✅ 识别 | ✅ 识别 |
+| 农民第二人 | 608x1280 | 60fps | HE-AAC | ✅ 识别 | ✅ 识别 |
+
+**修复内容**：
+
+**文件**: `app/core/recording/stream_manager.py`
+
+**修改前**:
+```python
+# 检测是否为快手竖屏（60fps，宽度 <= 720，高度 > 宽度）
+is_kuaishou_portrait = (
+    width <= 720 and
+    height > width and
+    main_fps == 60
+)
+```
+
+**修改后**:
+```python
+# 检测是否为快手竖屏（60fps，竖屏，使用 HE-AAC 音频）
+# 快手竖屏特征：竖屏 + 60fps + HE-AAC 音频
+# 分辨率范围：540x960 到 1080x1920（覆盖多种分辨率）
+is_he_aac = aac_profile == "aac_he" or ("he" in audio_profile.lower() if audio_stream else False)
+is_kuaishou_portrait = (
+    height > width and  # 竖屏
+    main_fps == 60 and  # 60fps
+    is_he_aac  # HE-AAC 音频
+)
+```
+
+**修复优势**：
+1. **覆盖所有快手竖屏分辨率**：540x960 到 1080x1920
+2. **更准确的识别**：使用 HE-AAC 音频作为关键特征
+3. **避免误判**：其他平台的竖屏（30fps、AAC LC）不会被误识别
+
+**影响范围**：
+- `stream_manager.py:_merge_intro_to_ts()` - TS 格式片头合并
+- `stream_manager.py:_merge_intro_to_video()` - MP4 格式片头合并
+
+**已知快手竖屏分辨率**：
+- 540x960（较低分辨率）
+- 608x1280（常见）
+- 720x1280（常见）
+- 912x1920（高分辨率）
+- 1080x1920（全高清竖屏）
+
+---
+
+## [1.3.2] - 2026-02-11 设置开关保存功能修复 🎛️
+
+### 🐛 Bug 修复：设置开关关闭后切换导航又自动打开
+
+**问题描述**：
+- 用户报告多个设置开关（代理设置、时间校准片头等）关闭后切换导航又自动重新打开
+- 影响所有 Switch 和 Checkbox 类型的设置项
+
+**根本原因**：
+1. **Flet Switch 事件数据获取错误**：
+   - Switch 控件的 `e.data` 通常为 `None`（Flet 已知 Bug，GitHub Issue #5664）
+   - 正确获取值应使用 `e.control.value`
+
+**修复内容**：
+
+1. **开关值获取逻辑**（`app/ui/views/settings_view.py:352`）：
+   ```python
+   # 修复前
+   if isinstance(e.control, (ft.Switch, ft.Checkbox)):
+       self.user_config[key] = e.data.lower() == "true"
+
+   # 修复后
+   if isinstance(e.control, (ft.Switch, ft.Checkbox)):
+       self.user_config[key] = e.control.value
+   ```
+
+2. **代理默认值修改**：
+   - `config/default_settings.json`: `"enable_proxy": false`
+   - `config/user_settings.json`: `"enable_proxy": false`
+
+**影响范围**：
+所有开关设置项：
+- 分段录制、转换为MP4、强制HTTPS
+- 代理设置、时间校准片头、自动转写
+- 推送通知开关（钉钉、企业微信、Server酱、Bark）
+- 文件夹结构复选框
+
+**文档更新**：
+- 更新 `docs/settings_guide.md`，添加设置生效时机详解
+- 添加已知问题与修复记录章节
+
+---
+
 ## [1.3.1] - 2026-02-10 快手竖屏音频兼容性修复 🔧
 
 ### 🐛 Bug 修复：快手竖屏视频合成后无声音

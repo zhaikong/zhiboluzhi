@@ -465,6 +465,22 @@ class LiveStreamRecorder:
             if channel_layout == "unknown":
                 channels = audio_stream.get("channels", 2) if audio_stream else 2
                 channel_layout = "stereo" if channels == 2 else "mono"
+            
+            # 提取音频比特率
+            bit_rate = audio_stream.get("bit_rate", "192000") if audio_stream else "192000"
+            try:
+                bit_rate_kbps = str(int(int(bit_rate) / 1000)) + "k"
+            except (ValueError, ZeroDivisionError):
+                bit_rate_kbps = "192k"
+            
+            # 检测 AAC profile
+            aac_profile = "aac"
+            if audio_stream:
+                audio_profile = audio_stream.get("profile", "LC").lower()
+                if "he" in audio_profile or "aac_he" in audio_profile:
+                    aac_profile = "aac_he"
+                else:
+                    aac_profile = "aac"
 
             # 3. 判断方向（竖屏 vs 横屏）
             is_portrait = width < height
@@ -494,7 +510,9 @@ class LiveStreamRecorder:
                 frame_rate=frame_rate_str,
                 pix_fmt=pix_fmt,
                 sample_rate=sample_rate,
-                channel_layout=channel_layout
+                channel_layout=channel_layout,
+                aac_profile=aac_profile,
+                bit_rate=bit_rate_kbps
             )
 
             return intro_path if success else None
@@ -549,6 +567,33 @@ class LiveStreamRecorder:
 
             logger.info(f"Generating adaptive intro: {width}x{height} ({'portrait' if is_portrait else 'landscape'})")
 
+            # 提取音频参数
+            audio_stream = next(
+                (s for s in props.get("streams", []) if s.get("codec_type") == "audio"),
+                None
+            )
+            sample_rate = str(audio_stream.get("sample_rate", "48000")) if audio_stream else "48000"
+            channel_layout = audio_stream.get("channel_layout", "stereo") if audio_stream else "stereo"
+            if channel_layout == "unknown":
+                channels = audio_stream.get("channels", 2) if audio_stream else 2
+                channel_layout = "stereo" if channels == 2 else "mono"
+            
+            # 提取音频比特率
+            bit_rate = audio_stream.get("bit_rate", "192000") if audio_stream else "192000"
+            try:
+                bit_rate_kbps = str(int(int(bit_rate) / 1000)) + "k"
+            except (ValueError, ZeroDivisionError):
+                bit_rate_kbps = "192k"
+            
+            # 检测 AAC profile
+            aac_profile = "aac"
+            if audio_stream:
+                audio_profile = audio_stream.get("profile", "LC").lower()
+                if "he" in audio_profile or "aac_he" in audio_profile:
+                    aac_profile = "aac_he"
+                else:
+                    aac_profile = "aac"
+
             # 5. 生成片头
             output_dir = os.path.dirname(video_path)
             intro_path = os.path.join(output_dir, "temp_intro.mp4")
@@ -567,7 +612,11 @@ class LiveStreamRecorder:
                 duration=duration,
                 capture_fps=capture_fps,
                 frame_rate=frame_rate,
-                pix_fmt=pix_fmt
+                pix_fmt=pix_fmt,
+                sample_rate=sample_rate,
+                channel_layout=channel_layout,
+                aac_profile=aac_profile,
+                bit_rate=bit_rate_kbps
             )
 
             return intro_path if success else None
@@ -633,6 +682,17 @@ class LiveStreamRecorder:
                 (s for s in props.get("streams", []) if s.get("codec_type") == "audio"),
                 None
             )
+            
+            # 检测是否为快手竖屏（宽度 <= 720，高度 > 宽度）
+            is_kuaishou_portrait = (
+                width <= 720 and
+                height > width
+            )
+            
+            if is_kuaishou_portrait:
+                logger.info(f"Detected Kuaishou portrait video: {width}x{height}@{main_fps}fps")
+            
+            # 提取音频参数并检测 HE-AAC
             if audio_stream:
                 sample_rate = str(audio_stream.get("sample_rate", "48000"))
                 channel_layout = audio_stream.get("channel_layout", "stereo")
@@ -640,38 +700,85 @@ class LiveStreamRecorder:
                     channels = audio_stream.get("channels", 2)
                     channel_layout = "stereo" if channels == 2 else "mono"
 
+                # 提取音频比特率
+                bit_rate = audio_stream.get("bit_rate", "192000")
+                try:
+                    bit_rate_kbps = str(int(int(bit_rate) / 1000)) + "k"
+                except (ValueError, ZeroDivisionError):
+                    bit_rate_kbps = "192k"
+
                 # 检测 AAC profile（HE-AAC 或 LC）
+                # FFmpeg 内置 AAC 编码器只支持 AAC LC，不支持 HE-AAC
+                # 统一使用 AAC LC 编码，如果主视频是 HE-AAC 则需要转换
                 audio_profile = audio_stream.get("profile", "LC").lower()
-                if "he" in audio_profile or "aac_he" in audio_profile:
-                    aac_profile = "aac_he"
-                    logger.info(f"Detected HE-AAC audio profile")
+                is_he_aac = "he" in audio_profile or "aac_he" in audio_profile
+                
+                if is_he_aac:
+                    # 所有 HE-AAC 视频都需要转换为 AAC LC 以便与片头合并
+                    aac_profile = "aac"
+                    logger.info(f"Detected HE-AAC audio profile, will convert to AAC LC for compatibility")
                 else:
                     aac_profile = "aac"
-                    logger.info(f"Detected AAC audio profile")
+                    logger.info(f"Detected AAC LC audio profile")
+                
+                logger.info(f"Source TS: {width}x{height} @ {main_fps}fps, {sample_rate}Hz, {bit_rate_kbps}")
             else:
                 sample_rate = "48000"
                 channel_layout = "stereo"
                 aac_profile = "aac"
+                bit_rate_kbps = "192k"
+                is_he_aac = False
+                
+                logger.info(f"Source TS: {width}x{height} @ {main_fps}fps, {sample_rate}Hz, {bit_rate_kbps}")
 
-            logger.info(f"Source TS: {width}x{height} @ {main_fps}fps, {sample_rate}Hz")
-
-            # 检测是否为快手竖屏（60fps，宽度 <= 720，高度 > 宽度）
-            is_kuaishou_portrait = (
-                width <= 720 and
-                height > width and
-                main_fps == 60
-            )
+            # HE-AAC 转换处理（适用于所有 HE-AAC 视频）
+            # FFmpeg 内置 AAC 编码器只支持 AAC LC，需要先转换主视频
+            source_for_merge = source_ts_path
+            if audio_stream and is_he_aac:
+                converted_ts = os.path.join(output_dir, "temp_converted.ts")
+                temp_files.append(converted_ts)
+                
+                logger.info(f"Converting HE-AAC to AAC LC for compatibility with intro video")
+                
+                convert_cmd = [
+                    ffmpeg_exe, "-y",
+                    "-i", source_ts_path,
+                    "-c:v", "copy",
+                    "-c:a", "aac",
+                    "-b:a", bit_rate_kbps,
+                    "-ar", sample_rate,
+                    "-ac", "2",
+                    "-f", "mpegts",
+                    converted_ts
+                ]
+                
+                process = await asyncio.create_subprocess_exec(
+                    *convert_cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    startupinfo=self.subprocess_start_info
+                )
+                stdout, stderr = await process.communicate()
+                
+                if process.returncode == 0:
+                    logger.info(f"Successfully converted HE-AAC to AAC LC")
+                    source_for_merge = converted_ts
+                else:
+                    logger.warning(f"Failed to convert HE-AAC to AAC LC: {stderr.decode()}")
+                    source_for_merge = source_ts_path
 
             # 2. 生成匹配的片头 TS（直接输出 TS 格式）
             intro_ts = os.path.join(output_dir, "temp_intro.ts")
             temp_files.append(intro_ts)
+
+            # 确保输出目录存在（修复：目录不存在导致片头生成失败）
+            os.makedirs(output_dir, exist_ok=True)
 
             time_proof_url = self.user_config.get("time_proof_url", "https://bjtime.org.cn")
             duration = int(self.user_config.get("time_proof_duration_seconds", 10))
 
             if is_kuaishou_portrait:
                 # 快手竖屏专用处理：使用固定参数避免 libaacplus 问题
-                logger.info(f"Detected Kuaishou portrait video: {width}x{height}@{main_fps}fps")
                 # 保持 60fps 输出，避免帧率不匹配导致卡顿
                 success = await self.intro_manager.generate_webpage_recording(
                     page_url=time_proof_url,
@@ -684,52 +791,12 @@ class LiveStreamRecorder:
                     pix_fmt=pix_fmt,
                     sample_rate=sample_rate,
                     channel_layout=channel_layout,
-                    aac_profile="aac",  # 固定使用 LC profile（兼容性更好）
+                    aac_profile="aac",  # 强制使用AAC LC编码以避免兼容性问题
+                    bit_rate=bit_rate_kbps,  # 使用主视频检测到的音频比特率
                     output_format="ts"
                 )
-
-                # 【关键修复】快手竖屏原始视频使用 HE-AAC，与片头的 AAC LC 不兼容
-                # 需要将原始 TS 的音频从 HE-AAC 转换为 AAC LC，才能正确合并
-                if aac_profile == "aac_he" or ("he" in audio_profile.lower() if audio_stream else False):
-                    logger.info("Kuaishou portrait video uses HE-AAC, converting to AAC LC for compatibility")
-                    converted_ts = os.path.join(output_dir, "temp_converted.ts")
-                    temp_files.append(converted_ts)
-
-                    cmd = [
-                        ffmpeg_exe, "-y",
-                        "-i", source_ts_path,
-                        "-c:v", "copy",  # 视频流复制
-                        "-c:a", "aac",   # 音频重编码为 AAC LC
-                        "-profile:a", "aac_low",
-                        "-b:a", "192k",
-                        "-ar", sample_rate,
-                        "-ac", "2",
-                        "-f", "mpegts",
-                        converted_ts
-                    ]
-
-                    logger.info(f"Converting HE-AAC to AAC LC: {source_ts_path}")
-                    process = await asyncio.create_subprocess_exec(
-                        *cmd,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                        startupinfo=self.subprocess_start_info
-                    )
-                    stdout, stderr = await process.communicate()
-
-                    if process.returncode != 0:
-                        logger.warning(f"HE-AAC to AAC LC conversion failed: {stderr.decode()}")
-                        # 转换失败，继续使用原始 TS（可能会导致音频丢失）
-                        source_for_merge = source_ts_path
-                    else:
-                        logger.success(f"HE-AAC to AAC LC conversion successful: {converted_ts}")
-                        source_for_merge = converted_ts
-                else:
-                    source_for_merge = source_ts_path
             else:
-                source_for_merge = source_ts_path
                 # 正常处理：使用检测到的参数
-                # 智能选择 Playwright 录制帧率（25 或 30）
                 config_capture_fps = int(self.user_config.get("time_proof_capture_fps", 30))
                 if main_fps <= 20:
                     capture_fps = 25
@@ -751,12 +818,22 @@ class LiveStreamRecorder:
                     pix_fmt=pix_fmt,
                     sample_rate=sample_rate,
                     channel_layout=channel_layout,
-                    aac_profile=aac_profile,
+                    aac_profile="aac",
+                    bit_rate=bit_rate_kbps,
                     output_format="ts"
                 )
 
             if not success or not os.path.exists(intro_ts):
-                logger.warning("Failed to generate intro TS")
+                logger.warning(f"Failed to generate intro TS. Will use original TS without intro")
+                # 即使片头生成失败，也要尝试使用原始TS文件
+                # 这样至少能保证生成完整的视频文件
+                try:
+                    if source_ts_path != output_ts_path:
+                        shutil.copy2(source_ts_path, output_ts_path)
+                        logger.info(f"Copied original TS to output: {output_ts_path}")
+                        return True
+                except Exception as e:
+                    logger.error(f"Failed to copy original TS: {e}")
                 return False
 
             # 3. 使用 concat demuxer 合并 TS 文件（全 -c copy）
@@ -868,22 +945,29 @@ class LiveStreamRecorder:
                     sample_rate = str(audio_stream.get("sample_rate", "48000"))
                     # 检测 AAC profile（用于快手竖屏检测）
                     audio_profile = audio_stream.get("profile", "LC").lower()
+                    if "he" in audio_profile or "aac_he" in audio_profile:
+                        aac_profile = "aac_he"
+                    else:
+                        aac_profile = "aac"
                 else:
                     sample_rate = "48000"
                     audio_profile = "LC"
+                    aac_profile = "aac"
 
             logger.info(f"Main video: {width}x{height} @ {main_fps}fps, {sample_rate}Hz")
 
-            # 检测是否为快手竖屏（60fps，宽度 <= 720，高度 > 宽度）
+            # 检测是否为快手竖屏（宽度 <= 720，高度 > 宽度）
             is_kuaishou_portrait = (
                 width <= 720 and
-                height > width and
-                main_fps == 60
+                height > width
             )
 
             # 2. 生成片头 TS 文件（使用主视频参数）
             intro_ts = os.path.join(output_dir, "temp_intro.ts")
             temp_files.append(intro_ts)
+
+            # 确保输出目录存在（修复：目录不存在导致片头生成失败）
+            os.makedirs(output_dir, exist_ok=True)
 
             # 获取时间证明配置
             time_proof_url = self.user_config.get("time_proof_url", "https://bjtime.org.cn")
@@ -905,8 +989,8 @@ class LiveStreamRecorder:
             # capture_fps 用于 Playwright 录制（只能是 25/30）
             frame_rate_str = f"{int(main_fps)}/1"
 
-            # 快手竖屏：固定使用 AAC LC profile
-            intro_aac_profile = "aac" if is_kuaishou_portrait else None
+            # 快手竖屏：使用主视频检测到的音频编码
+            intro_aac_profile = aac_profile if is_kuaishou_portrait else None
 
             success = await self.intro_manager.generate_webpage_recording(
                 page_url=time_proof_url,
@@ -919,6 +1003,7 @@ class LiveStreamRecorder:
                 sample_rate=sample_rate,
                 channel_layout="stereo",
                 aac_profile=intro_aac_profile,
+                bit_rate=bit_rate_kbps,
                 output_format="ts"
             )
 
@@ -956,45 +1041,9 @@ class LiveStreamRecorder:
                 await self._merge_intro_to_video_fallback(source_path, output_path)
                 return
 
-            # 【关键修复】快手竖屏：检测并转换 HE-AAC 音频
-            # 快手竖屏原始视频使用 HE-AAC，与片头的 AAC LC 不兼容
-            # 需要将 main_ts 的音频从 HE-AAC 转换为 AAC LC
-            if is_kuaishou_portrait and ("he" in audio_profile.lower()):
-                logger.info("Kuaishou portrait MP4 video uses HE-AAC, converting TS to AAC LC for compatibility")
-                converted_main_ts = os.path.join(output_dir, "temp_main_converted.ts")
-                temp_files.append(converted_main_ts)
-
-                cmd = [
-                    ffmpeg_exe, "-y",
-                    "-i", main_ts,
-                    "-c:v", "copy",  # 视频流复制
-                    "-c:a", "aac",   # 音频重编码为 AAC LC
-                    "-profile:a", "aac_low",
-                    "-b:a", "192k",
-                    "-ar", sample_rate,
-                    "-ac", "2",
-                    "-f", "mpegts",
-                    converted_main_ts
-                ]
-
-                logger.info(f"Converting HE-AAC to AAC LC in TS: {main_ts}")
-                process = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    startupinfo=self.subprocess_start_info
-                )
-                stdout, stderr = await process.communicate()
-
-                if process.returncode != 0:
-                    logger.warning(f"HE-AAC to AAC LC conversion failed: {stderr.decode()}")
-                    # 转换失败，继续使用原始 main_ts（可能会导致音频丢失）
-                    source_for_merge = main_ts
-                else:
-                    logger.success(f"HE-AAC to AAC LC conversion successful: {converted_main_ts}")
-                    source_for_merge = converted_main_ts
-            else:
-                source_for_merge = main_ts
+            # 片头音频编码已与主视频匹配（都是 HE-AAC 或都是 AAC LC）
+            # 直接使用 -c copy 合并，无需转换
+            source_for_merge = main_ts
 
             # 4. 合并两个 TS 文件
             concat_list = os.path.join(output_dir, "concat_list.txt")

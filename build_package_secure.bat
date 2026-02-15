@@ -220,7 +220,6 @@ echo     "flet-video==0.1.1",
 echo     "httpx[http2]^^^=0.28.1",
 echo     "screeninfo^^^=0.8.1",
 echo     "aiofiles^^^=24.1.0",
-echo     "streamget^^^=4.0.8",
 echo     "python-dotenv^^^=1.0.1",
 echo     "cachetools^^^=5.5.2",
 echo     "pystray^^^=0.19.5",
@@ -243,7 +242,7 @@ echo company = "io.github.zhaikong.voxcap"
 echo copyright = "Copyright (C) 2025 by VoxCap"
 echo compile.app = true
 echo compile.packages = true
-echo compile.cleanup = true
+echo compile.cleanup = false
 echo.
 echo [tool.flet.app]
 echo path = "."
@@ -264,7 +263,7 @@ echo.
 cd "%BUILD_TEMP%"
 
 REM 执行 Flet 打包
-flet pack windows --project . --dist ..\dist
+flet pack windows --project . --dist ..\dist --add-data "vendor;vendor" --hidden-import streamget --hidden-import streamget.platforms --hidden-import streamget.data --hidden-import streamget.requests --hidden-import streamget.utils --hidden-import streamget.cli --hidden-import streamget.scripts
 
 cd ..
 

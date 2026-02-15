@@ -13,6 +13,10 @@ from ..state.recording_card_state import RecordingCardState
 from .recording_dialog import RecordingDialog
 from .video_player import VideoPlayer
 
+# 性能优化工具导入
+from ...utils.performance_utils import debounce, throttle, get_update_scheduler
+from ...utils.async_utils import delay, schedule_delay
+
 
 class RecordingCardManager:
     def __init__(self, app):
@@ -286,7 +290,7 @@ class RecordingCardManager:
                 }
             )
             self.app.record_manager.stop_recording(recording, manually_stopped=True)
-            self.app.page.run_task(self.app.snack_bar.show_snack_bar, self._["stop_monitor_tip"])
+            await self.app.snack_bar.show_snack_bar(self._["stop_monitor_tip"])
         else:
             recording.update(
                 {
@@ -297,11 +301,12 @@ class RecordingCardManager:
                 }
             )
             self.app.page.run_task(self.app.record_manager.check_if_live, recording)
-            self.app.page.run_task(self.app.snack_bar.show_snack_bar, self._["start_monitor_tip"], ft.Colors.GREEN)
+            await self.app.snack_bar.show_snack_bar(self._["start_monitor_tip"], ft.Colors.GREEN)
 
+        # 立即更新 UI，确保小眼睛图标状态同步
         await self.update_card(recording)
         self.app.page.pubsub.send_others_on_topic("update", recording)
-        self.app.page.run_task(self.app.record_manager.persist_recordings)
+        await self.app.record_manager.persist_recordings()
 
     async def show_recording_info_dialog(self, recording: Recording):
         """Display a dialog with detailed information about the recording."""

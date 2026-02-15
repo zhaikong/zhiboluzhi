@@ -124,7 +124,7 @@ class RecordingManager:
                 selected=False,
             )
 
-            self.app.page.run_task(self.app.record_card_manager.update_card, recording)
+            # 注意：run_task 已移除，由批量操作方法负责更新 UI
             self.app.page.pubsub.send_others_on_topic("update", recording)
 
             self.app.page.run_task(self.check_if_live, recording)
@@ -145,7 +145,7 @@ class RecordingManager:
                 selected=False,
             )
             self.stop_recording(recording, manually_stopped=True)
-            self.app.page.run_task(self.app.record_card_manager.update_card, recording)
+            # 注意：run_task 已移除，由调用方负责更新 UI
             self.app.page.pubsub.send_others_on_topic("update", recording)
             if auto_save:
                 self.app.page.run_task(self.persist_recordings)
@@ -153,29 +153,101 @@ class RecordingManager:
     async def start_monitor_recordings(self):
         """
         Start monitoring multiple recordings based on user selection or all recordings if none are selected.
+
+        使用并发控制提升批量操作性能
         """
         selected_recordings = await self.get_selected_recordings()
         pre_start_monitor_recordings = selected_recordings if selected_recordings else self.recordings
         cards_obj = self.app.record_card_manager.cards_obj
-        for recording in pre_start_monitor_recordings:
-            if cards_obj[recording.rec_id]["card"].visible:
-                self.app.page.run_task(self.start_monitor_recording, recording, auto_save=False)
-        self.app.page.run_task(self.persist_recordings)
-        logger.info(f"Batch Start Monitor Recordings: {[i.rec_id for i in pre_start_monitor_recordings]}")
+
+        # 过滤出需要启动的录制
+        recordings_to_start = [
+            recording for recording in pre_start_monitor_recordings
+            if recording.rec_id in cards_obj and cards_obj[recording.rec_id]["card"].visible
+        ]
+
+        if not recordings_to_start:
+            logger.info("No recordings to start")
+            return
+
+        # 并发执行启动操作
+        start_tasks = []
+        for recording in recordings_to_start:
+            task = asyncio.create_task(
+                self.start_monitor_recording(recording, auto_save=False)
+            )
+            start_tasks.append(task)
+
+        # 等待所有启动操作完成
+        if start_tasks:
+            await asyncio.gather(*start_tasks, return_exceptions=True)
+
+        # 批量更新UI
+        update_tasks = []
+        for recording in recordings_to_start:
+            task = asyncio.create_task(
+                self.app.record_card_manager.update_card(recording)
+            )
+            update_tasks.append(task)
+
+        if update_tasks:
+            await asyncio.gather(*update_tasks, return_exceptions=True)
+
+        # 持久化保存
+        await self.persist_recordings()
+
+        logger.info(f"Batch Start Monitor Recordings: {[i.rec_id for i in recordings_to_start]}")
 
     async def stop_monitor_recordings(self, selected_recordings: list[Recording | None] | None = None):
         """
         Stop monitoring multiple recordings based on user selection or all recordings if none are selected.
+
+        使用并发控制提升批量操作性能
         """
         if not selected_recordings:
             selected_recordings = await self.get_selected_recordings()
-        pre_stop_monitor_recordings = selected_recordings or self.recordings
+
+        pre_stop_monitor_recordings = selected_recordings if selected_recordings else self.recordings
         cards_obj = self.app.record_card_manager.cards_obj
-        for recording in pre_stop_monitor_recordings:
-            if cards_obj[recording.rec_id]["card"].visible:
-                self.app.page.run_task(self.stop_monitor_recording, recording, auto_save=False)
-        self.app.page.run_task(self.persist_recordings)
-        logger.info(f"Batch Stop Monitor Recordings: {[i.rec_id for i in pre_stop_monitor_recordings]}")
+
+        # 过滤出需要停止的录制
+        recordings_to_stop = [
+            recording for recording in pre_stop_monitor_recordings
+            if recording.rec_id in cards_obj and cards_obj[recording.rec_id]["card"].visible
+        ]
+
+        if not recordings_to_stop:
+            logger.info("No recordings to stop")
+            return
+
+        # 并发执行停止操作（使用asyncio.gather）
+        stop_tasks = []
+        for recording in recordings_to_stop:
+            # 创建异步任务，不等待完成
+            task = asyncio.create_task(
+                self.stop_monitor_recording(recording, auto_save=False)
+            )
+            stop_tasks.append(task)
+
+        # 等待所有停止操作完成
+        if stop_tasks:
+            await asyncio.gather(*stop_tasks, return_exceptions=True)
+
+        # 批量更新UI（只更新一次）
+        update_tasks = []
+        for recording in recordings_to_stop:
+            task = asyncio.create_task(
+                self.app.record_card_manager.update_card(recording)
+            )
+            update_tasks.append(task)
+
+        if update_tasks:
+            await asyncio.gather(*update_tasks, return_exceptions=True)
+
+        # 持久化保存（只保存一次）
+        await self.persist_recordings()
+
+        logger.info(f"Batch Stop Monitor Recordings: {[i.rec_id for i in recordings_to_stop]}")
 
     async def get_selected_recordings(self):
         return [recording for recording in self.recordings if recording.selected]
@@ -249,6 +321,13 @@ class RecordingManager:
         """Check if the live stream is available, fetch stream data and update is_live status."""
 
         recording.manually_stopped = False
+
+        # Clear previous error details when starting a new check
+        # This ensures we don't get stuck in error state and can retry
+        if recording.error_details is not None:
+            recording.error_details = None
+            logger.debug(f"Cleared previous error details for: {recording.url}")
+
         if recording.is_recording or recording.stopping_in_progress:
             logger.debug(f"Skip check_if_live because recording is busy: {recording.url}")
             return
@@ -474,7 +553,15 @@ class RecordingManager:
             recording.start_time = None
             recording.is_recording = False
             recording.manually_stopped = manually_stopped
-            recording.status_info = RecordingStatus.NOT_RECORDING
+
+            # 根据monitor_status决定最终状态
+            if recording.monitor_status:
+                # 如果还在监控，状态改为MONITORING
+                recording.status_info = RecordingStatus.MONITORING
+            else:
+                # 如果停止监控，状态改为STOPPED_MONITORING
+                recording.status_info = RecordingStatus.STOPPED_MONITORING
+
             logger.info(f"Stopped recording for {recording.title}")
 
             self.app.page.run_task(self._reset_stopping_flag, recording)

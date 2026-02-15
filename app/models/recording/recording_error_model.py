@@ -20,7 +20,7 @@ class RecordingErrorType(Enum):
     STREAM_API_ERROR = "STREAM_API_ERROR"  # Platform API error
     STREAM_RATE_LIMITED = "STREAM_RATE_LIMITED"  # API rate limit exceeded
     STREAM_AUTH_REQUIRED = "STREAM_AUTH_REQUIRED"  # Authentication required
-    STREAM GEO_BLOCKED = "STREAM_GEO_BLOCKED"  # Geo-restriction
+    STREAM_GEO_BLOCKED = "STREAM_GEO_BLOCKED"  # Geo-restriction
 
     # FFmpeg errors (200-299)
     FFMPEG_NOT_INSTALLED = "FFMPEG_NOT_INSTALLED"  # FFmpeg not found

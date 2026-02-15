@@ -29,3 +29,6 @@ logger.add(
     rotation="500 KB",
     encoding="utf-8",
 )
+
+logger.success = lambda msg, *args: logger.log("SUCCESS", msg, *args)
+
