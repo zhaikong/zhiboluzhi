@@ -4,17 +4,17 @@ echo   VoxCap Build Verification
 echo ========================================
 echo.
 
-set "BUILD_DIR=dist_enterprise"
+if "%BUILD_DIR%"=="" set "BUILD_DIR=dist\Win版\VoxCap"
 set "ERRORS=0"
 
 REM 检查关键文件
 echo Checking build output...
 
-if not exist "%BUILD_DIR%\voxcap.exe" (
-    echo [FAIL] voxcap.exe missing
+if not exist "%BUILD_DIR%\VoxCap.exe" (
+    echo [FAIL] VoxCap.exe missing
     set /a ERRORS+=1
 ) else (
-    echo [OK]  voxcap.exe found
+    echo [OK]  VoxCap.exe found
 )
 
 if not exist "%BUILD_DIR%\_internal\vendor\streamget\__init__.py" (
@@ -30,6 +30,13 @@ if not exist "%BUILD_DIR%\tools\ffmpeg\bin\ffmpeg.exe" (
     echo [OK]  FFmpeg bundled
 )
 
+if not exist "%BUILD_DIR%\tools\node\node.exe" (
+    echo [FAIL] Node.js not bundled
+    set /a ERRORS+=1
+) else (
+    echo [OK]  Node.js bundled
+)
+
 REM 检查资源文件
 if not exist "%BUILD_DIR%\_internal\assets" (
     echo [WARN] Assets directory missing
@@ -41,6 +48,14 @@ if not exist "%BUILD_DIR%\_internal\locales" (
 
 if not exist "%BUILD_DIR%\_internal\config" (
     echo [WARN] Config directory missing
+)
+
+if exist "%BUILD_DIR%\logs\*" (
+    echo [WARN] logs directory is not empty
+)
+
+if exist "%BUILD_DIR%\downloads\*" (
+    echo [WARN] downloads directory is not empty
 )
 
 REM 检查文档

@@ -5,6 +5,7 @@ yt-dlp 封装器
 """
 
 import asyncio
+import inspect
 import yt_dlp
 from typing import Dict, Any, Optional, Callable, List
 from ...utils.logger import logger
@@ -26,6 +27,7 @@ class YtdlpWrapper:
         output_dir: str,
         quality: str = "best",
         progress_hook: Optional[Callable] = None,
+        cookie_header: Optional[str] = None,
     ):
         """
         初始化 yt-dlp 封装器
@@ -38,11 +40,12 @@ class YtdlpWrapper:
         self.output_dir = output_dir
         self.quality = quality
         self.progress_hook = progress_hook
+        self.cookie_header = cookie_header
         self.ydl_opts = self._get_default_opts()
 
     def _get_default_opts(self) -> Dict[str, Any]:
         """获取默认配置"""
-        return {
+        opts = {
             'outtmpl': f'{self.output_dir}/%(title)s.%(ext)s',
             'format': self._get_format_string(),
             'quiet': False,
@@ -59,6 +62,12 @@ class YtdlpWrapper:
             # 代理设置（从配置读取）
             'proxy': None,
         }
+        if self.cookie_header:
+            opts['http_headers'] = {
+                'Cookie': self.cookie_header,
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+            }
+        return opts
 
     def _get_format_string(self) -> str:
         """
@@ -91,37 +100,34 @@ class YtdlpWrapper:
                 progress_data['progress'] = 0
 
             if self.progress_hook:
-                # 在新事件循环中执行回调
-                try:
-                    loop = asyncio.get_event_loop()
-                    if loop.is_running():
-                        asyncio.create_task(self.progress_hook('progress', progress_data))
-                except RuntimeError:
-                    pass  # 没有运行的事件循环
+                self._dispatch_hook('progress', progress_data)
 
         elif d['status'] == 'finished':
             if self.progress_hook:
-                try:
-                    loop = asyncio.get_event_loop()
-                    if loop.is_running():
-                        asyncio.create_task(
-                            self.progress_hook('finished', {'filepath': d['filename']})
-                        )
-                except RuntimeError:
-                    pass
+                self._dispatch_hook('finished', {'filepath': d['filename']})
 
     def _on_post_process(self, d: Dict[str, Any]) -> None:
         """后处理回调"""
         if d['status'] == 'finished':
             if self.progress_hook:
+                self._dispatch_hook('post_process', d)
+
+    def _dispatch_hook(self, status: str, data: Dict[str, Any]) -> None:
+        """兼容同步/异步 progress hook。"""
+        if not self.progress_hook:
+            return
+
+        try:
+            result = self.progress_hook(status, data)
+            if inspect.isawaitable(result):
                 try:
-                    loop = asyncio.get_event_loop()
-                    if loop.is_running():
-                        asyncio.create_task(
-                            self.progress_hook('post_process', d)
-                        )
+                    loop = asyncio.get_running_loop()
                 except RuntimeError:
-                    pass
+                    asyncio.run(result)
+                else:
+                    loop.create_task(result)
+        except Exception as e:
+            logger.debug(f"Progress hook dispatch failed: {e}")
 
     async def download(self, url: str) -> Dict[str, Any]:
         """

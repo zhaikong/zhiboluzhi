@@ -34,6 +34,34 @@ class Transcript:
     created_at: str = ""
     file_size: int = 0
 
+    def render_timestamped_text(self) -> str:
+        """Render transcript text with timestamps when segments are available."""
+        if self.segments:
+            lines = []
+            for segment in self.segments:
+                start_str = self._format_duration(segment.start)
+                end_str = self._format_duration(segment.end)
+                lines.append(f"[{start_str} - {end_str}] {segment.text.strip()}")
+            return "\n".join(lines)
+        return self.transcription_text
+
+    def find_matching_segments(self, query: str) -> List[Segment]:
+        """Return transcript segments matching the query."""
+        query = (query or "").strip().lower()
+        if not query or not self.segments:
+            return []
+        return [
+            segment for segment in self.segments
+            if query in segment.text.lower()
+        ]
+
+    @staticmethod
+    def _format_duration(seconds: float) -> str:
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        secs = int(seconds % 60)
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""
         return {
@@ -134,11 +162,16 @@ class TranscriptManager:
         results = []
 
         for t in self.transcripts:
+            rendered_text = t.render_timestamped_text().lower()
             # Search in filename
             if query_lower in os.path.basename(t.video_file_path).lower():
                 results.append(t)
+            elif query_lower in os.path.basename(t.audio_file_path).lower():
+                results.append(t)
             # Search in transcription text
             elif query_lower in t.transcription_text.lower():
+                results.append(t)
+            elif query_lower in rendered_text:
                 results.append(t)
 
         return results

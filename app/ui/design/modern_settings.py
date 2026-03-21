@@ -82,11 +82,11 @@ def create_modern_dropdown(options, value, on_change, width=200, data=None):
         on_change=on_change,
         width=width,
         border_color=ft.colors.TRANSPARENT,
-        bgcolor=ft.colors.with_opacity(0.05, ft.colors.BLACK),
+        bgcolor="#F5F7FA",
         border_radius=8,
         text_size=13,
         content_padding=12,
-        focused_bgcolor=ft.colors.with_opacity(0.08, ft.colors.BLACK)
+        focused_bgcolor="#EEF2F7"
     )
     if data is not None:
         dropdown.data = data

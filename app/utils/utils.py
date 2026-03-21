@@ -69,6 +69,9 @@ def trace_error_decorator(func: callable) -> callable:
 
             # Classify error type based on error message
             error_msg = str(e).lower()
+            if "risk control" in error_msg or "风控" in error_msg or "captcha" in error_msg or "安全验证" in error_msg:
+                # Platform anti-bot / verification triggered. Often resolves with cooldown, cookies or proxy.
+                return StreamFetchError(str(e), "rate_limited")
             if "ip banned" in error_msg or "ip封禁" in error_msg:
                 return StreamFetchError(str(e), "ip_banned")
             elif "vr live" in error_msg or "vr直播" in error_msg:

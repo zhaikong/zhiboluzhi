@@ -10,4 +10,5 @@ class DelayedTaskExecutor:
         if self.save_timer:
             self.save_timer.cancel()
 
-        self.save_timer = self.app.page.run_task(task, delay or self.delay)
+        effective_delay = self.delay if delay is None else delay
+        self.save_timer = self.app.page.run_task(task, effective_delay)

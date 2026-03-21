@@ -4,12 +4,22 @@
 提供结构化的错误处理策略，确保错误处理的一致性
 """
 import asyncio
-import logging
 from typing import Optional, Callable, Any, Type, Tuple
 from functools import wraps
 
+from ..utils.logger import logger
 
-logger = logging.getLogger(__name__)
+
+def _log_handled_exception(func_name: str, error: Exception) -> None:
+    logger.bind(
+        code=getattr(error, "code", None),
+        technical_details=getattr(error, "technical_details", None),
+        troubleshooting_hint=getattr(error, "troubleshooting_hint", None),
+    ).exception(f"Handled error in {func_name}: {getattr(error, 'message', str(error))}")
+
+
+def _log_unhandled_exception(func_name: str, error: Exception) -> None:
+    logger.exception(f"Unhandled error in {func_name}: {str(error)}")
 
 
 class ErrorCode:
@@ -182,25 +192,14 @@ def safe_execute(
             except HandledError as e:
                 # 已经是已处理的错误，直接传递
                 if log_error:
-                    logger.error(
-                        f"Handled error in {func.__name__}: {e.message}",
-                        extra={
-                            'code': e.code,
-                            'technical_details': e.technical_details,
-                            'troubleshooting_hint': e.troubleshooting_hint
-                        },
-                        exc_info=True
-                    )
+                    _log_handled_exception(func.__name__, e)
                 if raise_on_error:
                     raise
                 return default_return
             except Exception as e:
                 # 未处理的异常，包装为 HandledError
                 if log_error:
-                    logger.error(
-                        f"Unhandled error in {func.__name__}: {str(e)}",
-                        exc_info=True
-                    )
+                    _log_unhandled_exception(func.__name__, e)
                 if raise_on_error:
                     if error_code:
                         raise HandledError(
@@ -218,24 +217,13 @@ def safe_execute(
                 return func(*args, **kwargs)
             except HandledError as e:
                 if log_error:
-                    logger.error(
-                        f"Handled error in {func.__name__}: {e.message}",
-                        extra={
-                            'code': e.code,
-                            'technical_details': e.technical_details,
-                            'troubleshooting_hint': e.troubleshooting_hint
-                        },
-                        exc_info=True
-                    )
+                    _log_handled_exception(func.__name__, e)
                 if raise_on_error:
                     raise
                 return default_return
             except Exception as e:
                 if log_error:
-                    logger.error(
-                        f"Unhandled error in {func.__name__}: {str(e)}",
-                        exc_info=True
-                    )
+                    _log_unhandled_exception(func.__name__, e)
                 if raise_on_error:
                     if error_code:
                         raise HandledError(

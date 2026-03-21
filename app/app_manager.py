@@ -1,13 +1,17 @@
 import os
+import re
 import sys
 import time
+import asyncio
 
 import flet as ft
 
-from . import execute_dir
+from . import execute_dir, resource_dir
 from .core.config.config_manager import ConfigManager
 from .core.config.language_manager import LanguageManager
 from .core.recording.record_manager import RecordingManager
+from .core.recording.recording_runtime import FletRecordingRuntime
+from .core.media.intro_manager import IntroManager
 from .core.runtime.process_manager import AsyncProcessManager
 from .core.update.update_checker import UpdateChecker
 from .initialization.installation_manager import InstallationManager
@@ -33,7 +37,7 @@ except ImportError:
 
 
 from .utils import utils
-from .utils.app_paths import get_app_base_dir, get_user_data_dir
+from .utils.app_paths import get_default_download_dir, get_user_data_dir
 from .utils.logger import logger
 
 
@@ -76,9 +80,10 @@ class App:
         self.install_progress = None
         self.page = page
         self.run_path = execute_dir
-        self.assets_dir = os.path.join(execute_dir, "assets")
+        self.resource_path = resource_dir
+        self.assets_dir = os.path.join(self.resource_path, "assets")
         self.process_manager = AsyncProcessManager()
-        self.config_manager = ConfigManager(self.run_path)
+        self.config_manager = ConfigManager(self.run_path, resource_path=self.resource_path)
         self.license_manager = LicenseManager()
         self.disk_recording_enabled = True
         self.is_web_mode = False
@@ -94,12 +99,13 @@ class App:
         self.settings = SettingsPage(self)
         self.language_manager = LanguageManager(self)
         self.language_code = self.settings.language_code
+        self.is_mobile = False
         self.about = AboutPage(self)
         self.recordings = RecordingsPage(self)
         self.home = HomePage(self)
 
         self.transcripts = TranscriptsPage(self) if TranscriptsPage else _ComingSoonPage(self, "语音转文字")
-        self.downloads = DownloadsPage(self) if DownloadsPage else _ComingSoonPage(self, "下载管理")
+        self.downloads = DownloadsPage(self) if DownloadsPage else _ComingSoonPage(self, "短视频下载")
         self.pages = self.initialize_pages()
         self.sidebar = NavigationSidebar(self)
         self.left_navigation_menu = LeftNavigationMenu(self)
@@ -117,6 +123,7 @@ class App:
             ]
         )
         self.snack_bar = ShowSnackBar(self)
+        self.record_runtime = FletRecordingRuntime(self)
         self.subprocess_start_up_info = utils.get_startup_info()
         self.record_manager = RecordingManager(self)
         self.record_card_manager = RecordingCardManager(self)
@@ -124,6 +131,8 @@ class App:
         self._loading_page = False
         self.recording_enabled = True
         self.permission_dialog_shown = False
+        self.shutdown_in_progress = False
+        self._cleanup_lock = asyncio.Lock()
         self.install_manager = InstallationManager(self)
         self.update_checker = UpdateChecker(self)
         self.license_manager.refresh_state()
@@ -164,12 +173,22 @@ class App:
         self.content_area.update()
 
     async def cleanup(self):
-        try:
-            await self.process_manager.cleanup()
-        except ConnectionError:
-            logger.warning("Connection lost, process may have terminated")
-        except Exception as e:
-            logger.error(f"Error during cleanup: {e}")
+        async with self._cleanup_lock:
+            if self.shutdown_in_progress:
+                logger.info("Cleanup already in progress, skipping duplicate request")
+                return
+
+            self.shutdown_in_progress = True
+            try:
+                await self.record_manager.prepare_shutdown()
+                await self.process_manager.cleanup()
+                await IntroManager.close_shared_browser()
+            except ConnectionError:
+                logger.warning("Connection lost, process may have terminated")
+            except Exception as e:
+                logger.error(f"Error during cleanup: {e}")
+            finally:
+                logger.info("Application cleanup finished")
 
     def add_ffmpeg_process(self, process):
         self.process_manager.add_process(process)
@@ -224,7 +243,7 @@ class App:
 
         language = self.language_manager.language.get("permission_dialog", {})
         # 便携式应用模式：使用程序所在目录作为推荐路径
-        recommended_path = os.path.join(get_app_base_dir(), "downloads")
+        recommended_path = get_default_download_dir()
         if self.settings.user_config.get("live_save_path") != recommended_path:
             self.settings.user_config["live_save_path"] = recommended_path
             await self.config_manager.save_user_config(self.settings.user_config)
@@ -270,6 +289,21 @@ class App:
             self.dialog_area.update()
 
     @staticmethod
+    def _is_windows_style_path(path: str) -> bool:
+        return bool(re.match(r"^[A-Za-z]:[\\/]", (path or "").strip()))
+
+    @classmethod
+    def _is_foreign_platform_path(cls, path: str) -> bool:
+        path = (path or "").strip()
+        if not path:
+            return False
+        if sys.platform != "win32" and cls._is_windows_style_path(path):
+            return True
+        if sys.platform == "win32" and path.startswith("/"):
+            return True
+        return False
+
+    @staticmethod
     def _is_path_within(path: str, root: str) -> bool:
         try:
             path_abs = os.path.abspath(os.path.normcase(path))
@@ -279,13 +313,17 @@ class App:
             return False
 
     def _sanitize_recording_dirs(self, restricted_roots: list[str]) -> None:
-        if not restricted_roots:
+        if not restricted_roots and sys.platform == "win32":
             return
 
         updated = False
         for recording in self.record_manager.recordings:
             recording_dir = (recording.recording_dir or "").strip()
             if not recording_dir:
+                continue
+            if self._is_foreign_platform_path(recording_dir):
+                recording.recording_dir = None
+                updated = True
                 continue
             expanded_dir = os.path.expanduser(recording_dir)
             for root in restricted_roots:
@@ -298,26 +336,27 @@ class App:
             self.page.run_task(self.record_manager.persist_recordings)
 
     def ensure_safe_save_path(self):
-        if not getattr(sys, "frozen", False):
-            return
-
         live_save_path = (self.settings.user_config.get("live_save_path") or "").strip()
+        should_handle_live_save_path = getattr(sys, "frozen", False) or self._is_foreign_platform_path(live_save_path)
         # 便携式应用模式：使用程序所在目录作为推荐路径
-        recommended_path = os.path.join(get_app_base_dir(), "downloads")
+        recommended_path = get_default_download_dir()
         needs_override = False
         blocked_path = live_save_path or recommended_path
 
         restricted_roots = []
 
-        if not live_save_path:
+        if should_handle_live_save_path and not live_save_path:
             needs_override = True
-        else:
+        elif should_handle_live_save_path:
             expanded_path = os.path.expanduser(live_save_path)
             blocked_path = expanded_path
-            for root in restricted_roots:
-                if self._is_path_within(expanded_path, root):
-                    needs_override = True
-                    break
+            if self._is_foreign_platform_path(live_save_path):
+                needs_override = True
+            else:
+                for root in restricted_roots:
+                    if self._is_path_within(expanded_path, root):
+                        needs_override = True
+                        break
             if not needs_override:
                 try:
                     os.makedirs(expanded_path, exist_ok=True)
@@ -326,7 +365,7 @@ class App:
                 except OSError:
                     needs_override = True
 
-        if needs_override and live_save_path != recommended_path:
+        if should_handle_live_save_path and needs_override and live_save_path != recommended_path:
             self.settings.user_config["live_save_path"] = recommended_path
             self.page.run_task(self.config_manager.save_user_config, self.settings.user_config)
             if live_save_path:

@@ -1,5 +1,5 @@
 """
-下载管理页面
+短视频下载页面
 
 提供短视频下载功能，支持抖音、快手、TikTok 等平台。
 """
@@ -15,12 +15,13 @@ from ..design import (
 )
 from ...core.download.video_downloader import VideoDownloader
 from ...models.download.download_task_model import DownloadTask, DownloadStatus
+from ...utils.app_paths import get_default_download_dir
 from ...utils.logger import logger
 
 
 class DownloadsPage(PageBase):
     """
-    下载管理页面
+    短视频下载页面
 
     功能：
     - 添加下载任务（输入 URL）
@@ -72,7 +73,7 @@ class DownloadsPage(PageBase):
                 ft.Container(height=Spacing.SM),
                 ft.Container(
                     content=ft.Text(
-                        "提示: yt-dlp 主要支持单个视频下载，直播间回放支持有限。短链接（如 v.douyin.com）可能无法解析。",
+                        "默认匿名下载抖音/快手分享链接；抖音解析失败时会自动尝试本机浏览器上下文，不需要手工填写 Cookie。",
                         size=11,
                         color=Win11Colors.TEXT_TERTIARY,
                     ),
@@ -107,13 +108,13 @@ class DownloadsPage(PageBase):
                     ft.Column(
                         controls=[
                             ft.Text(
-                                "下载管理",
+                                "短视频下载",
                                 size=24,
                                 weight=ft.FontWeight.BOLD,
                                 color=Win11Colors.TEXT_PRIMARY,
                             ),
                             ft.Text(
-                                "支持抖音、快手、TikTok 等平台短视频下载（单个视频）",
+                                "支持输入抖音、快手短视频链接或分享文本进行下载",
                                 size=12,
                                 color=Win11Colors.TEXT_SECONDARY,
                             ),
@@ -148,7 +149,7 @@ class DownloadsPage(PageBase):
     def _create_url_input_area(self) -> ft.Container:
         """创建 URL 输入区域"""
         self.url_input = ft.TextField(
-            hint_text="输入视频链接（支持抖音、快手、TikTok 单个视频下载）",
+            hint_text="输入抖音/快手/TikTok 视频链接，或直接粘贴分享文案（默认匿名下载）",
             expand=True,
             border_radius=BorderRadius.MEDIUM,
             height=48,
@@ -318,10 +319,7 @@ class DownloadsPage(PageBase):
             return
 
         quality = self.quality_dropdown.value
-        output_dir = self.app.settings.user_config.get(
-            "download_dir",
-            os.path.join(os.path.expanduser("~"), "Downloads", "VoxCap")
-        )
+        output_dir = (self.app.settings.user_config.get("download_dir") or "").strip() or get_default_download_dir()
 
         try:
             # 添加下载任务
@@ -337,7 +335,7 @@ class DownloadsPage(PageBase):
             self.url_input.update()
 
             # 显示成功提示
-            await self.app.snack_bar.show_snack_bar("已添加下载任务", duration=2000)
+            await self.app.snack_bar.show_snack_bar(f"已添加下载任务：{task.platform}", duration=2000)
 
             # 刷新任务列表
             await self._refresh_task_list()
@@ -355,6 +353,17 @@ class DownloadsPage(PageBase):
 
         input_text = input_text.strip()
 
+        # 先过滤掉明显不可下载的推荐页/首页链接
+        invalid_patterns = [
+            'douyin.com/?',
+            'douyin.com/recommend',
+            'kuaishou.com/?',
+            'kuaishou.com/hot',
+        ]
+        for pattern in invalid_patterns:
+            if pattern in input_text.lower():
+                return None
+
         # 如果输入本身就是有效 URL，直接返回
         url_pattern = re.compile(
             r'^(https?://)?(www\.)?[-a-zA-Z0-9@:%._\+~#=]{1,256}'
@@ -367,9 +376,8 @@ class DownloadsPage(PageBase):
             return input_text
 
         # 尝试从分享文本中提取 URL
-        # 支持格式：https://xxx.com/xxx 或 v.douyin.com/xxx
         url_extract_pattern = re.compile(
-            r'(https?://[^\s]+|v\.[a-z0-9]+\.[a-z]+/[^\s]+)'
+            r'(https?://[^\s，,]+|(?:v|vm|vt)\.[a-z0-9.-]+\.[a-z]+/[^\s，,]+)'
         )
         matches = url_extract_pattern.findall(input_text)
         if matches:
@@ -377,16 +385,6 @@ class DownloadsPage(PageBase):
             if not url.startswith('http'):
                 url = 'https://' + url
             return url
-
-        # 检查是否是常见的无效输入（推荐页面等）
-        invalid_patterns = [
-            'douyin.com/?',
-            'douyin.com/recommend',
-            'kuaishou.com/?',
-        ]
-        for pattern in invalid_patterns:
-            if pattern in input_text.lower():
-                return None
 
         return None
 
@@ -404,6 +402,11 @@ class DownloadsPage(PageBase):
             # 如果任务状态改变，刷新列表
             if task.status in [DownloadStatus.COMPLETED, DownloadStatus.FAILED]:
                 self.app.page.run_task(self._refresh_task_list)
+
+    def _async_handler(self, callback, *args):
+        def handler(_):
+            self.app.page.run_task(callback, *args)
+        return handler
 
     async def _refresh_task_list(self):
         """刷新任务列表"""
@@ -570,7 +573,7 @@ class DownloadsPage(PageBase):
                         icon=ft.Icons.CLOSE_ROUNDED,
                         tooltip="取消",
                         icon_size=16,
-                        on_click=lambda e: self._cancel_task(task.task_id),
+                        on_click=self._async_handler(self._cancel_task, task.task_id),
                     ),
                 ],
             )
@@ -578,8 +581,14 @@ class DownloadsPage(PageBase):
             return ft.Row(
                 controls=[
                     ft.IconButton(
+                        icon=ft.Icons.PLAY_CIRCLE_OUTLINE_ROUNDED,
+                        tooltip="打开文件",
+                        icon_size=16,
+                        on_click=lambda e: self._open_file(task.filepath),
+                    ),
+                    ft.IconButton(
                         icon=ft.Icons.FOLDER_OPEN_ROUNDED,
-                        tooltip="打开文件位置",
+                        tooltip="打开目录",
                         icon_size=16,
                         on_click=lambda e: self._open_file_location(task.filepath),
                     ),
@@ -598,13 +607,13 @@ class DownloadsPage(PageBase):
                         icon=ft.Icons.REFRESH_ROUNDED,
                         tooltip="重试",
                         icon_size=16,
-                        on_click=lambda e: self._retry_task(task),
+                        on_click=self._async_handler(self._retry_task, task),
                     ),
                     ft.IconButton(
                         icon=ft.Icons.DELETE_ROUNDED,
                         tooltip="删除",
                         icon_size=16,
-                        on_click=lambda e: self._delete_task(task.task_id),
+                        on_click=self._async_handler(self._delete_task, task.task_id),
                     ),
                 ],
             )
@@ -615,7 +624,7 @@ class DownloadsPage(PageBase):
                         icon=ft.Icons.CLOSE_ROUNDED,
                         tooltip="取消",
                         icon_size=16,
-                        on_click=lambda e: self._cancel_task(task.task_id),
+                        on_click=self._async_handler(self._cancel_task, task.task_id),
                     ),
                 ],
             )
@@ -704,7 +713,7 @@ class DownloadsPage(PageBase):
     def _open_file_location(self, filepath: str):
         """打开文件位置"""
         if not filepath or not os.path.exists(filepath):
-            self.app.snack_bar.show_snack_bar("文件不存在", duration=2000)
+            self.app.page.run_task(self.app.snack_bar.show_snack_bar, "文件不存在", None, 2000)
             return
 
         try:
@@ -715,7 +724,23 @@ class DownloadsPage(PageBase):
                 subprocess.run(["open", os.path.dirname(filepath)])
         except Exception as e:
             logger.error(f"Failed to open file location: {e}")
-            self.app.snack_bar.show_snack_bar("打开失败", duration=2000)
+            self.app.page.run_task(self.app.snack_bar.show_snack_bar, "打开失败", None, 2000)
+
+    def _open_file(self, filepath: str):
+        """直接打开下载完成的文件。"""
+        if not filepath or not os.path.exists(filepath):
+            self.app.page.run_task(self.app.snack_bar.show_snack_bar, "下载完成但文件未找到", None, 2000)
+            return
+
+        try:
+            if os.name == "nt":
+                os.startfile(filepath)
+            else:
+                import subprocess
+                subprocess.run(["open", filepath], check=False)
+        except Exception as e:
+            logger.error(f"Failed to open file: {e}")
+            self.app.page.run_task(self.app.snack_bar.show_snack_bar, "文件打开失败", None, 2000)
 
     async def _clear_completed_on_click(self, e):
         """清空已完成的任务"""

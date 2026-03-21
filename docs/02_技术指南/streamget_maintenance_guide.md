@@ -190,10 +190,10 @@ class PlatformHealthMonitor:
 
 ```
 # 关键错误日志模式
-grep -r "it triggered risk control" logs/
-grep -r "Fetch stream data error" logs/
-grep -r "VR live is not supported" logs/
-grep -r "KeyError" logs/
+grep "it triggered risk control" logs/VoxCap-App.log
+grep "Fetch stream data error" logs/VoxCap-App.log
+grep "VR live is not supported" logs/VoxCap-App.log
+grep "KeyError" logs/VoxCap-Error.log
 ```
 
 ---

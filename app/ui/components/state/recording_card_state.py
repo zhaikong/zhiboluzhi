@@ -13,6 +13,9 @@ class RecordingCardState:
     def get_card_state(recording: Recording) -> CardStateType:
         if recording.is_recording:
             return CardStateType.RECORDING
+        elif (not recording.monitor_status or
+              recording.status_info == RecordingStatus.NOT_IN_SCHEDULED_CHECK):
+            return CardStateType.STOPPED
         elif recording.status_info in RecordingCardState.ERROR_STATUSES:
             return CardStateType.ERROR
         elif recording.is_checking:
@@ -22,9 +25,6 @@ class RecordingCardState:
         elif (not recording.is_live and recording.monitor_status and
               recording.status_info != RecordingStatus.NOT_IN_SCHEDULED_CHECK):
             return CardStateType.OFFLINE
-        elif (not recording.monitor_status or 
-              recording.status_info == RecordingStatus.NOT_IN_SCHEDULED_CHECK):
-            return CardStateType.STOPPED
         return CardStateType.UNKNOWN
     
     @staticmethod

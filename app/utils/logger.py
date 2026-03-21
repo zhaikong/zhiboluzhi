@@ -3,32 +3,51 @@ import sys
 
 from loguru import logger
 
-script_path = os.path.split(os.path.realpath(sys.argv[0]))[0]
+from .app_paths import get_logs_dir
+
+LOG_LEVEL = os.getenv("VOXCAP_LOG_LEVEL", "INFO").upper()
+LOG_DIR = get_logs_dir("VoxCap")
+APP_LOG_PATH = os.path.join(LOG_DIR, "VoxCap-App.log")
+STREAM_LOG_PATH = os.path.join(LOG_DIR, "VoxCap-Stream.log")
+ERROR_LOG_PATH = os.path.join(LOG_DIR, "VoxCap-Error.log")
+
+logger.remove()
+logger.add(
+    sys.stderr,
+    level=LOG_LEVEL,
+    format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {message}",
+)
 
 logger.add(
-    f"{script_path}/logs/langbo.log",
+    APP_LOG_PATH,
     level="DEBUG",
     format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name}:{function}:{line} - {message}",
     filter=lambda i: i["level"].name != "STREAM",
     serialize=False,
-    enqueue=True,
-    retention=3,
-    rotation="3 MB",
+    retention=10,
+    rotation="10 MB",
     encoding="utf-8",
 )
 
 logger.level("STREAM", no=22, color="<blue>")
 logger.add(
-    f"{script_path}/logs/play_url.log",
+    STREAM_LOG_PATH,
     level="STREAM",
     format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {message}",
     filter=lambda i: i["level"].name == "STREAM",
     serialize=False,
-    enqueue=True,
-    retention=1,
-    rotation="500 KB",
+    retention=5,
+    rotation="5 MB",
     encoding="utf-8",
 )
 
-logger.success = lambda msg, *args: logger.log("SUCCESS", msg, *args)
-
+logger.add(
+    ERROR_LOG_PATH,
+    level="ERROR",
+    format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name}:{function}:{line} - {message}",
+    filter=lambda i: i["level"].name in {"ERROR", "CRITICAL"},
+    serialize=False,
+    retention=20,
+    rotation="10 MB",
+    encoding="utf-8",
+)

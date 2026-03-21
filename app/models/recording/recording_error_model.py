@@ -224,11 +224,20 @@ class RecordingErrorDetail:
         url: str
     ) -> "RecordingErrorDetail":
         """Create error for authentication requirement."""
+        platform_norm = (platform or "unknown").lower()
+        if platform_norm == "douyin":
+            # Douyin commonly shows "risk control" or captcha when missing cookies.
+            # Present a direct next-step so users can resolve quickly.
+            message = "需要 Cookie/请稍后重试"
+            hint = "到 设置 -> Cookies -> Douyin 粘贴浏览器 Cookie；如刚触发风控，请等待一段时间后再试"
+        else:
+            message = "该直播间需要登录或Cookie认证"
+            hint = "请在设置中配置对应平台的Cookie"
         return cls(
             error_type=RecordingErrorType.STREAM_AUTH_REQUIRED,
-            message="该直播间需要登录或Cookie认证",
+            message=message,
             technical_details=f"Authentication required for {platform}: {url}",
-            troubleshooting_hint="请在设置中配置对应平台的Cookie",
+            troubleshooting_hint=hint,
             context={"platform": platform, "url": url}
         )
 

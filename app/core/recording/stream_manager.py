@@ -23,6 +23,8 @@ from ..platforms.platform_handlers import StreamData
 from ..runtime.process_manager import BackgroundService
 from ...utils.power_manager import prevent_sleep, allow_sleep
 from ..media.intro_manager import IntroManager
+from .recording_runtime import NullRecordingRuntime
+from .recording_service_context import RecordingServiceContext
 
 # DEBUG MARKER
 logger.info("DEBUG_MARKER: Optimized video composition - TS-first merge with zero re-encoding")
@@ -35,18 +37,22 @@ class LiveStreamRecorder:
     DEFAULT_SAVE_FORMAT = "mp4"
     DEFAULT_QUALITY = VideoQuality.OD
 
-    def __init__(self, app, recording, recording_info):
+    def __init__(self, app, recording, recording_info, service_context: RecordingServiceContext | None = None):
         self.app = app
-        self.settings = app.settings
+        self.context = service_context
+        self.settings = self.context.settings if self.context else app.settings
+        self.runtime = getattr(app, "record_runtime", None) or NullRecordingRuntime()
         self.recording = recording
         self.recording_info = recording_info
-        self.subprocess_start_info = app.subprocess_start_up_info
+        self.subprocess_start_info = (
+            self.context.subprocess_start_info if self.context else app.subprocess_start_up_info
+        )
         self.should_stop = False  # manually stopped
 
         self.user_config = self.settings.user_config
         self.account_config = self.settings.accounts_config
         self.platform_key = self._get_info("platform_key")
-        self.cookies = self.settings.cookies_config.get(self.platform_key)
+        self.cookies = self._resolve_platform_cookies()
 
         self.platform = self._get_info("platform")
         self.live_url = self._get_info("live_url")
@@ -63,14 +69,90 @@ class LiveStreamRecorder:
         self.pre_generated_intro_path = None  # 预生成的时间认证视频路径
         self.intro_manager = IntroManager(app)  # 片头管理器
         os.makedirs(self.output_dir, exist_ok=True)
-        self.app.language_manager.add_observer(self)
+        if self.context:
+            self.context.add_language_observer(self)
+        else:
+            self.app.language_manager.add_observer(self)
         self._ = {}
         self.load()
 
+    def _resolve_platform_cookies(self) -> str | None:
+        cookie_keys = [self.platform_key, f"{self.platform_key}_cookie"]
+        if self.platform_key == "kuaishou":
+            cookie_keys.insert(1, "kuaishou_cookie")
+        for key in cookie_keys:
+            value = self.settings.cookies_config.get(key)
+            if value:
+                return value
+        return None
+
     def load(self):
-        language = self.app.language_manager.language
+        language = self.context.get_language() if self.context else self.app.language_manager.language
         for key in ("recording_manager", "stream_manager"):
             self._.update(language.get(key, {}))
+
+    def _schedule(self, callback, *args):
+        return self.runtime.schedule(callback, *args)
+
+    def _persist_recordings(self):
+        if self.context:
+            return self.context.schedule_persist_recordings()
+        return self._schedule(self.app.record_manager.persist_recordings)
+
+    def _recording_enabled(self) -> bool:
+        return self.context.recording_enabled if self.context else self.app.recording_enabled
+
+    def _add_process(self, process) -> None:
+        if self.context:
+            self.context.add_process(process)
+        else:
+            self.app.add_ffmpeg_process(process)
+
+    def _stop_recording(self) -> None:
+        if self.context:
+            self.context.stop_recording(self.recording)
+        else:
+            self.app.record_manager.stop_recording(self.recording)
+
+    def _schedule_check_if_live(self):
+        if self.context:
+            return self.context.schedule_check_if_live(self.recording)
+        return self._schedule(self.app.record_manager.check_if_live, self.recording)
+
+    def _is_kuaishou_portrait_video(self, width: int, height: int) -> bool:
+        return self.platform_key == "kuaishou" and height > width
+
+    async def _build_ts_to_mp4_audio_args(self, media_path: str) -> list[str]:
+        props = await self.intro_manager.probe_file(media_path)
+        if not props:
+            return ["-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"]
+
+        audio_stream = next(
+            (stream for stream in props.get("streams", []) if stream.get("codec_type") == "audio"),
+            None,
+        )
+        if not audio_stream:
+            return ["-an"]
+
+        sample_rate = str(audio_stream.get("sample_rate", "44100"))
+        bit_rate = audio_stream.get("bit_rate", "128000")
+        try:
+            bit_rate_kbps = f"{max(64, int(int(bit_rate) / 1000))}k"
+        except (TypeError, ValueError, ZeroDivisionError):
+            bit_rate_kbps = "128k"
+
+        # 快手竖屏 TS -> MP4 主要问题出在音频封装阶段，统一重写 AAC 更稳。
+        return ["-c:a", "aac", "-b:a", bit_rate_kbps, "-ar", sample_rate, "-ac", "2"]
+
+    async def _sync_recording_ui(self, *, message: str | None = None, publish: bool = True, **snackbar_kwargs):
+        try:
+            await self.runtime.update_card(self.recording)
+            if publish:
+                self.runtime.publish_recording_update(self.recording)
+            if message:
+                await self.runtime.show_snack_bar(message, **snackbar_kwargs)
+        except Exception as exc:
+            logger.debug(f"Failed to sync recording UI: {exc}")
 
     def _get_info(self, key: str, default: T = None) -> T:
         return self.recording_info.get(key, default) or default
@@ -178,7 +260,7 @@ class LiveStreamRecorder:
 
         os.makedirs(output_dir, exist_ok=True)
         self.recording.recording_dir = output_dir
-        self.app.page.run_task(self.app.record_manager.persist_recordings)
+        self._persist_recordings()
         return output_dir
 
     def _get_save_path(self, filename: str, use_direct_download: bool = False) -> str:
@@ -258,7 +340,23 @@ class LiveStreamRecorder:
             account_type=self.account_config.get(self.platform_key, {}).get("account_type")
         )
 
-        stream_info = await handler.get_stream_info(self.live_url)
+        max_attempts = 3 if self.platform_key in {"douyin", "kuaishou"} else 1
+        stream_info = None
+        for attempt in range(1, max_attempts + 1):
+            stream_info = await handler.get_stream_info(self.live_url)
+            is_retryable_error = (
+                isinstance(stream_info, utils.StreamFetchError)
+                and stream_info.error_type in {"rate_limited", "js_error", "unknown"}
+                and attempt < max_attempts
+            )
+            if not is_retryable_error:
+                break
+            delay_seconds = min(attempt * 2, 5)
+            logger.warning(
+                f"Retry fetch stream for {self.platform_key}: attempt={attempt}/{max_attempts}, "
+                f"error_type={stream_info.error_type}, delay={delay_seconds}s"
+            )
+            await asyncio.sleep(delay_seconds)
         self.recording.is_checking = False
         return stream_info
 
@@ -278,8 +376,8 @@ class LiveStreamRecorder:
         self.set_preview_url(stream_info)
 
         try:
-            if self.recording.rec_id in self.app.record_manager.active_recorders:
-                old_recorder = self.app.record_manager.active_recorders[self.recording.rec_id]
+            old_recorder = self.context.get_active_recorder(self.recording.rec_id) if self.context else None
+            if old_recorder:
                 logger.warning(
                     f"Found existing recorder instance for {self.recording.rec_id}, id: {id(old_recorder)}, stopping it"
                 )
@@ -287,7 +385,10 @@ class LiveStreamRecorder:
 
                 await asyncio.sleep(1)
             
-            self.app.record_manager.active_recorders[self.recording.rec_id] = self
+            if self.context:
+                self.context.set_active_recorder(self.recording.rec_id, self)
+            else:
+                self.app.record_manager.active_recorders[self.recording.rec_id] = self
             logger.info(f"Saved recorder instance for {self.recording.rec_id}, id: {id(self)}")
         except Exception as e:
             logger.error(f"Failed to save recorder instance: {e}")
@@ -307,7 +408,7 @@ class LiveStreamRecorder:
                 proxy=self.proxy
             )
 
-            self.app.page.run_task(
+            self._schedule(
                 self.start_direct_download,
                 stream_info.anchor_name,
                 self.live_url,
@@ -379,9 +480,11 @@ class LiveStreamRecorder:
 
     async def remove_active_recorder(self):
         try:
-            if self.recording.rec_id in self.app.record_manager.active_recorders:
+            if self.context:
+                self.context.remove_active_recorder(self.recording.rec_id)
+            elif self.recording.rec_id in self.app.record_manager.active_recorders:
                 del self.app.record_manager.active_recorders[self.recording.rec_id]
-                logger.info(f"Removed recorder from active_recorders: {self.recording.rec_id}")
+            logger.info(f"Removed recorder from active_recorders: {self.recording.rec_id}")
         except Exception as e:
             logger.error(f"Failed to remove recorder instance: {e}")
 
@@ -625,6 +728,57 @@ class LiveStreamRecorder:
             logger.error(f"Error generating adaptive intro: {e}")
             return None
 
+    async def _create_streamer_homepage_intro_segment(
+        self,
+        *,
+        output_dir: str,
+        width: int,
+        height: int,
+        duration: int,
+        frame_rate: str,
+        pix_fmt: str,
+        sample_rate: str,
+        channel_layout: str,
+        output_format: str,
+        temp_files: list[str],
+    ) -> str | None:
+        page_url = (self.recording.streamer_page_url or "").strip()
+        if not page_url:
+            return None
+
+        screenshot_path = os.path.join(output_dir, "temp_streamer_page.png")
+        suffix = "ts" if output_format.lower() == "ts" else "mp4"
+        segment_path = os.path.join(output_dir, f"temp_streamer_page.{suffix}")
+        temp_files.extend([screenshot_path, segment_path])
+
+        screenshot_success = await self.intro_manager.capture_page_screenshot_with_cookie(
+            page_url,
+            screenshot_path,
+            cookie_header=self.cookies,
+        )
+        if not screenshot_success:
+            logger.warning("Failed to capture streamer homepage screenshot, skipping homepage intro")
+            return None
+
+        segment_success = await self.intro_manager.generate_screenshot_video(
+            screenshot_path=screenshot_path,
+            output_path=segment_path,
+            width=width,
+            height=height,
+            duration=duration,
+            frame_rate=frame_rate,
+            pix_fmt=pix_fmt,
+            sample_rate=sample_rate,
+            channel_layout=channel_layout,
+            output_format=output_format,
+        )
+        if not segment_success or not os.path.exists(segment_path):
+            logger.warning("Failed to generate streamer homepage intro segment, skipping homepage intro")
+            return None
+
+        logger.info(f"Streamer homepage intro segment ready: {segment_path}")
+        return segment_path
+
     async def _merge_intro_to_ts(self, source_ts_path: str, output_ts_path: str) -> bool:
         """
         直接合并片头和原始 TS 文件
@@ -683,11 +837,8 @@ class LiveStreamRecorder:
                 None
             )
             
-            # 检测是否为快手竖屏（宽度 <= 720，高度 > 宽度）
-            is_kuaishou_portrait = (
-                width <= 720 and
-                height > width
-            )
+            # 快手竖屏分辨率跨度较大，不能再依赖 width <= 720 的旧判断。
+            is_kuaishou_portrait = self._is_kuaishou_portrait_video(width, height)
             
             if is_kuaishou_portrait:
                 logger.info(f"Detected Kuaishou portrait video: {width}x{height}@{main_fps}fps")
@@ -776,52 +927,39 @@ class LiveStreamRecorder:
 
             time_proof_url = self.user_config.get("time_proof_url", "https://bjtime.org.cn")
             duration = int(self.user_config.get("time_proof_duration_seconds", 10))
+            homepage_duration = int(self.user_config.get("streamer_page_duration_seconds", 5))
+
+            config_capture_fps = int(self.user_config.get("time_proof_capture_fps", 30))
+            if main_fps <= 20:
+                capture_fps = 25
+            elif main_fps >= 50:
+                capture_fps = 30 if config_capture_fps < 60 else 30
+            else:
+                capture_fps = 30
+
+            frame_rate_str = f"{max(1, int(round(main_fps or 30)))}" + "/1"
 
             if is_kuaishou_portrait:
-                # 快手竖屏专用处理：使用固定参数避免 libaacplus 问题
-                # 保持 60fps 输出，避免帧率不匹配导致卡顿
-                success = await self.intro_manager.generate_webpage_recording(
-                    page_url=time_proof_url,
-                    output_path=intro_ts,
-                    width=width,
-                    height=height,
-                    duration=duration,
-                    capture_fps=30,  # Playwright 录制帧率（只能 25 或 30）
-                    frame_rate="60/1",  # 输出 60fps 匹配原始视频
-                    pix_fmt=pix_fmt,
-                    sample_rate=sample_rate,
-                    channel_layout=channel_layout,
-                    aac_profile="aac",  # 强制使用AAC LC编码以避免兼容性问题
-                    bit_rate=bit_rate_kbps,  # 使用主视频检测到的音频比特率
-                    output_format="ts"
+                logger.info(
+                    f"Using portrait-compatible intro settings for Kuaishou: "
+                    f"{width}x{height}@{frame_rate_str}"
                 )
-            else:
-                # 正常处理：使用检测到的参数
-                config_capture_fps = int(self.user_config.get("time_proof_capture_fps", 30))
-                if main_fps <= 20:
-                    capture_fps = 25
-                elif main_fps >= 50:
-                    capture_fps = 60 if config_capture_fps >= 60 else 30
-                else:
-                    capture_fps = 30
 
-                frame_rate_str = f"{int(main_fps)}/1"
-
-                success = await self.intro_manager.generate_webpage_recording(
-                    page_url=time_proof_url,
-                    output_path=intro_ts,
-                    width=width,
-                    height=height,
-                    duration=duration,
-                    capture_fps=capture_fps,
-                    frame_rate=frame_rate_str,
-                    pix_fmt=pix_fmt,
-                    sample_rate=sample_rate,
-                    channel_layout=channel_layout,
-                    aac_profile="aac",
-                    bit_rate=bit_rate_kbps,
-                    output_format="ts"
-                )
+            success = await self.intro_manager.generate_webpage_recording(
+                page_url=time_proof_url,
+                output_path=intro_ts,
+                width=width,
+                height=height,
+                duration=duration,
+                capture_fps=capture_fps,
+                frame_rate=frame_rate_str,
+                pix_fmt=pix_fmt,
+                sample_rate=sample_rate,
+                channel_layout=channel_layout,
+                aac_profile="aac",
+                bit_rate=bit_rate_kbps,
+                output_format="ts"
+            )
 
             if not success or not os.path.exists(intro_ts):
                 logger.warning(f"Failed to generate intro TS. Will use original TS without intro")
@@ -836,12 +974,27 @@ class LiveStreamRecorder:
                     logger.error(f"Failed to copy original TS: {e}")
                 return False
 
+            homepage_ts = await self._create_streamer_homepage_intro_segment(
+                output_dir=output_dir,
+                width=width,
+                height=height,
+                duration=homepage_duration,
+                frame_rate=frame_rate_str,
+                pix_fmt=pix_fmt,
+                sample_rate=sample_rate,
+                channel_layout=channel_layout,
+                output_format="ts",
+                temp_files=temp_files,
+            )
+
             # 3. 使用 concat demuxer 合并 TS 文件（全 -c copy）
             concat_list = os.path.join(output_dir, "concat_list.txt")
             temp_files.append(concat_list)
 
             with open(concat_list, 'w', encoding='utf-8') as f:
                 f.write(f"file '{intro_ts}'\n")
+                if homepage_ts:
+                    f.write(f"file '{homepage_ts}'\n")
                 # 使用转换后的 TS（快手竖屏）或原始 TS
                 f.write(f"file '{source_for_merge}'\n")
 
@@ -902,6 +1055,11 @@ class LiveStreamRecorder:
         try:
             output_dir = os.path.dirname(output_path)
             ffmpeg_exe = get_ffmpeg_exe()
+            audio_stream = None
+            sample_rate = "48000"
+            audio_profile = "lc"
+            bit_rate_kbps = "192k"
+            is_he_aac = False
 
             # 1. 探测主视频参数
             props = await self.intro_manager.probe_file(source_path)
@@ -943,24 +1101,28 @@ class LiveStreamRecorder:
 
                 if audio_stream:
                     sample_rate = str(audio_stream.get("sample_rate", "48000"))
-                    # 检测 AAC profile（用于快手竖屏检测）
+                    bit_rate = audio_stream.get("bit_rate", "192000")
+                    try:
+                        bit_rate_kbps = str(int(int(bit_rate) / 1000)) + "k"
+                    except (ValueError, ZeroDivisionError):
+                        bit_rate_kbps = "192k"
+
+                    # 检测 AAC profile（仅用于判断主视频是否需要先转 AAC LC）
                     audio_profile = audio_stream.get("profile", "LC").lower()
-                    if "he" in audio_profile or "aac_he" in audio_profile:
-                        aac_profile = "aac_he"
-                    else:
-                        aac_profile = "aac"
+                    is_he_aac = "he" in audio_profile or "aac_he" in audio_profile
                 else:
                     sample_rate = "48000"
                     audio_profile = "LC"
-                    aac_profile = "aac"
+                    bit_rate_kbps = "192k"
+                    is_he_aac = False
 
-            logger.info(f"Main video: {width}x{height} @ {main_fps}fps, {sample_rate}Hz")
-
-            # 检测是否为快手竖屏（宽度 <= 720，高度 > 宽度）
-            is_kuaishou_portrait = (
-                width <= 720 and
-                height > width
+            logger.info(
+                f"Main video: {width}x{height} @ {main_fps}fps, {sample_rate}Hz, "
+                f"{bit_rate_kbps}, profile={audio_profile}"
             )
+
+            # 快手竖屏只看方向和平台，不再限制分辨率。
+            is_kuaishou_portrait = self._is_kuaishou_portrait_video(width, height)
 
             # 2. 生成片头 TS 文件（使用主视频参数）
             intro_ts = os.path.join(output_dir, "temp_intro.ts")
@@ -972,6 +1134,7 @@ class LiveStreamRecorder:
             # 获取时间证明配置
             time_proof_url = self.user_config.get("time_proof_url", "https://bjtime.org.cn")
             duration = int(self.user_config.get("time_proof_duration_seconds", 10))
+            homepage_duration = int(self.user_config.get("streamer_page_duration_seconds", 5))
 
             # 计算片头录制帧率（Playwright 只支持 25 或 30）
             # 如果主视频帧率 ≤ 20，使用 25fps；否则使用 30fps
@@ -989,8 +1152,9 @@ class LiveStreamRecorder:
             # capture_fps 用于 Playwright 录制（只能是 25/30）
             frame_rate_str = f"{int(main_fps)}/1"
 
-            # 快手竖屏：使用主视频检测到的音频编码
-            intro_aac_profile = aac_profile if is_kuaishou_portrait else None
+            # 片头始终使用 AAC LC。
+            # 如果主视频是 HE-AAC，则在主视频 TS 侧先转 AAC LC 再做 concat。
+            intro_aac_profile = "aac"
 
             success = await self.intro_manager.generate_webpage_recording(
                 page_url=time_proof_url,
@@ -1012,6 +1176,19 @@ class LiveStreamRecorder:
                 if source_path != output_path:
                     shutil.copy2(source_path, output_path)
                 return
+
+            homepage_ts = await self._create_streamer_homepage_intro_segment(
+                output_dir=output_dir,
+                width=width,
+                height=height,
+                duration=homepage_duration,
+                frame_rate=frame_rate_str,
+                pix_fmt=pix_fmt,
+                sample_rate=sample_rate,
+                channel_layout="stereo",
+                output_format="ts",
+                temp_files=temp_files,
+            )
 
             # 3. 将主视频转为 TS（流复制，快速）
             main_ts = os.path.join(output_dir, "temp_main.ts")
@@ -1041,9 +1218,41 @@ class LiveStreamRecorder:
                 await self._merge_intro_to_video_fallback(source_path, output_path)
                 return
 
-            # 片头音频编码已与主视频匹配（都是 HE-AAC 或都是 AAC LC）
-            # 直接使用 -c copy 合并，无需转换
             source_for_merge = main_ts
+            if audio_stream and is_he_aac:
+                converted_main_ts = os.path.join(output_dir, "temp_main_aac_lc.ts")
+                temp_files.append(converted_main_ts)
+
+                logger.info("Detected HE-AAC in main video, converting main TS audio to AAC LC before concat")
+                convert_cmd = [
+                    ffmpeg_exe, "-y",
+                    "-i", main_ts,
+                    "-c:v", "copy",
+                    "-c:a", "aac",
+                    "-b:a", bit_rate_kbps,
+                    "-ar", sample_rate,
+                    "-ac", "2",
+                    "-f", "mpegts",
+                    converted_main_ts
+                ]
+
+                process = await asyncio.create_subprocess_exec(
+                    *convert_cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    startupinfo=self.subprocess_start_info
+                )
+                stdout, stderr = await process.communicate()
+
+                if process.returncode == 0:
+                    source_for_merge = converted_main_ts
+                    logger.info("Main TS audio converted to AAC LC successfully")
+                else:
+                    logger.warning(
+                        f"Failed to convert main TS audio to AAC LC: {stderr.decode()}"
+                    )
+                    await self._merge_intro_to_video_fallback(source_path, output_path)
+                    return
 
             # 4. 合并两个 TS 文件
             concat_list = os.path.join(output_dir, "concat_list.txt")
@@ -1051,6 +1260,8 @@ class LiveStreamRecorder:
 
             with open(concat_list, 'w', encoding='utf-8') as f:
                 f.write(f"file '{intro_ts}'\n")
+                if homepage_ts:
+                    f.write(f"file '{homepage_ts}'\n")
                 # 使用转换后的 TS（快手竖屏）或原始 main_ts
                 f.write(f"file '{source_for_merge}'\n")
 
@@ -1081,11 +1292,13 @@ class LiveStreamRecorder:
                 await self._merge_intro_to_video_fallback(source_path, output_path)
                 return
 
-            # 5. 转回 MP4（流复制）
+            # 5. 转回 MP4。TS -> MP4 时统一重写音频，避免播放器对快手竖屏音频兼容性差。
+            audio_args = await self._build_ts_to_mp4_audio_args(output_ts)
             cmd = [
                 ffmpeg_exe, "-y",
                 "-i", output_ts,
-                "-c", "copy",  # 流复制，保持质量
+                "-c:v", "copy",
+                *audio_args,
                 "-movflags", "+faststart",  # 优化播放
                 output_path
             ]
@@ -1236,7 +1449,7 @@ class LiveStreamRecorder:
 
             logger.info(f"Starting automatic transcription for: {video_path}")
 
-            # 导入 Whisper 服务
+            # 导入本地语音转写服务
             from ...core.transcription.whisper_service import WhisperService, extract_audio_from_video
 
             # 提取音频
@@ -1249,12 +1462,17 @@ class LiveStreamRecorder:
 
             logger.success(f"Audio extracted: {audio_path}")
 
-            # 获取模型选择
-            model = self.user_config.get("whisper_model", "medium")
+            # 获取模型选择，兼容旧版 whisper_model 配置
+            model = (
+                self.user_config.get("transcription_model")
+                or self.user_config.get("whisper_model")
+                or WhisperService.DEFAULT_MODEL
+            )
+            model = WhisperService.normalize_model_name(model)
 
             # 开始转写
-            logger.info(f"Starting Whisper transcription with model: {model}")
-            whisper_service = WhisperService(self.app.settings)
+            logger.info(f"Starting local transcription with model: {model}")
+            whisper_service = WhisperService(self.app.config_manager)
 
             # 获取视频文件名用于显示
             video_name = os.path.basename(video_path)
@@ -1271,13 +1489,28 @@ class LiveStreamRecorder:
         except Exception as e:
             logger.error(f"Error during automatic transcription: {e}")
 
+    async def _postprocess_transcript_assets(self, video_path: str) -> None:
+        """为语音转文字准备同名音频，并在开启时自动转写。"""
+        if not video_path or not os.path.exists(video_path):
+            return
+
+        try:
+            from ...core.transcription.whisper_service import extract_audio_from_video
+            await extract_audio_from_video(video_path=video_path)
+            logger.info(f"Sidecar audio extracted for transcript import: {video_path}")
+        except Exception as audio_error:
+            logger.warning(f"Sidecar audio extraction skipped: {audio_error}")
+
+        if self.user_config.get("auto_transcribe_after_record", False):
+            await self._trigger_auto_transcription(video_path)
+
     async def recheck_live_status(self):
         if not self.should_stop:
             # not manually stopped
             recording_duration = time.time() - self.recording_start_time
             if recording_duration > self.min_valid_recording_duration:
-                if self.app.recording_enabled and not self.is_flv_preferred_platform:
-                    self.app.page.run_task(self.app.record_manager.check_if_live, self.recording)
+                if self._recording_enabled() and not self.is_flv_preferred_platform:
+                    self._schedule_check_if_live()
             else:
                 # === Fix: Distinguish between "Recording Error" and "Not Live" status ===
                 # When recording duration < 25 seconds, check the actual live stream status
@@ -1349,7 +1582,7 @@ class LiveStreamRecorder:
                 startupinfo=self.subprocess_start_info
             )
 
-            self.app.add_ffmpeg_process(process)
+            self._add_process(process)
             self.recording.status_info = RecordingStatus.RECORDING
             self.recording.record_url = record_url
             logger.info(f"Recording in Progress: {live_url}")
@@ -1358,7 +1591,7 @@ class LiveStreamRecorder:
             self.start_intro_text = f"Recording Start Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
 
             while True:
-                if self.should_stop or self.recording.force_stop or not self.app.recording_enabled:
+                if self.should_stop or self.recording.force_stop or not self._recording_enabled():
                     logger.info(f"Preparing to End Recording: {live_url}")
                     await self.remove_active_recorder()
                     self.recording.is_recording = False
@@ -1418,11 +1651,10 @@ class LiveStreamRecorder:
                     self.set_recording_error(error_detail)
 
                     try:
-                        self.app.record_manager.stop_recording(self.recording)
-                        await self.app.record_card_manager.update_card(self.recording)
-                        self.app.page.pubsub.send_others_on_topic("update", self.recording)
-                        await self.app.snack_bar.show_snack_bar(
-                            record_name + " " + self._["record_stream_error"], duration=2000
+                        self._stop_recording()
+                        await self._sync_recording_ui(
+                            message=record_name + " " + self._["record_stream_error"],
+                            duration=2000,
                         )
                     except Exception as e:
                         logger.debug(f"Failed to update UI: {e}")
@@ -1442,18 +1674,18 @@ class LiveStreamRecorder:
                         logger.success(f"Live recording has stopped: {record_name}")
                     else:
                         logger.success(f"Live recording completed: {record_name}")
-                        self.app.page.run_task(self.end_message_push)
+                        self._schedule(self.end_message_push)
                     
                     try:
                         self.recording.update({"display_title": display_title})
-                        self.app.page.run_task(self.app.record_card_manager.update_card, self.recording)
-                        self.app.page.pubsub.send_others_on_topic("update", self.recording)
+                        self.runtime.schedule_update_card(self.recording)
+                        self.runtime.publish_recording_update(self.recording)
                     except Exception as e:
                         logger.debug(f"Failed to update UI: {e}")
 
-                if not self.app.recording_enabled:
+                if not self._recording_enabled():
                     self.recording.status_info = RecordingStatus.NOT_RECORDING_SPACE
-                    self.app.page.run_task(self.stop_recording_notify)
+                    self._schedule(self.stop_recording_notify)
 
                 await self.recheck_live_status()
 
@@ -1490,7 +1722,7 @@ class LiveStreamRecorder:
                             except OSError as e:
                                 logger.warning(f"Failed to list segment directory: {segment_dir}, error={e}")
                                 if isinstance(e, PermissionError) or getattr(e, "errno", None) in (1, 13):
-                                    self.app.page.run_task(self.app.show_permission_dialog, segment_dir)
+                                    self.runtime.schedule_show_permission_dialog(segment_dir)
                                 dir_files = []
                             ts_files = [f for f in dir_files if f.lower().endswith(".ts")]
                             if timestamp_match:
@@ -1551,10 +1783,12 @@ class LiveStreamRecorder:
                         else:
                             logger.warning("Failed to add intro to TS file, keeping original")
 
+                    await self._postprocess_transcript_assets(save_file_path)
+
                 if self.user_config.get("execute_custom_script") and script_command:
                     logger.info("Prepare a direct script in the background")
                     try:
-                        self.app.page.run_task(
+                        self._schedule(
                             self.custom_script_execute,
                             script_command,
                             record_name,
@@ -1590,11 +1824,10 @@ class LiveStreamRecorder:
             self.set_recording_error(error_detail)
 
             try:
-                self.app.record_manager.stop_recording(self.recording)
-                await self.app.record_card_manager.update_card(self.recording)
-                self.app.page.pubsub.send_others_on_topic("update", self.recording)
-                await self.app.snack_bar.show_snack_bar(
-                    record_name + " " + self._["no_ffmpeg_tip"], duration=4000
+                self._stop_recording()
+                await self._sync_recording_ui(
+                    message=record_name + " " + self._["no_ffmpeg_tip"],
+                    duration=4000,
                 )
             except Exception as e:
                 logger.debug(f"Failed to update UI: {e}")
@@ -1608,7 +1841,7 @@ class LiveStreamRecorder:
 
     async def converts_mp4(self, converts_file_path: str, is_original_delete: bool = True, add_intro_override: bool = None) -> None:
         """Asynchronous transcoding method, can be added to the background service to continue execution"""
-        if not self.app.recording_enabled:
+        if not self._recording_enabled():
             logger.info(f"Application is closing, adding transcoding task to background service: {converts_file_path}")
             BackgroundService.get_instance().add_task(
                 self.converts_mp4_sync, converts_file_path, is_original_delete, add_intro_override
@@ -1680,12 +1913,17 @@ class LiveStreamRecorder:
                     base_name = base_name.replace("_merged", "")
                 save_path = base_name + ".mp4"
 
+                if source_for_conversion.lower().endswith(".ts"):
+                    audio_args = await self._build_ts_to_mp4_audio_args(source_for_conversion)
+                else:
+                    audio_args = ["-c:a", "copy"]
+
                 # TS → MP4 转换（仅此一次转换）
                 ffmpeg_command = [
                     get_ffmpeg_exe(),
                     "-i", source_for_conversion,
                     "-c:v", "copy",
-                    "-c:a", "copy",
+                    *audio_args,
                     "-f", "mp4",
                     "-movflags", "+faststart",
                     "-y",
@@ -1699,7 +1937,7 @@ class LiveStreamRecorder:
                     startupinfo=self.subprocess_start_info
                 )
 
-                self.app.add_ffmpeg_process(process)
+                self._add_process(process)
                 task = asyncio.create_task(asyncio.wait_for(process.communicate(), timeout=1800.0))
                 _, stderr = await task
                 if process.returncode == 0:
@@ -1727,9 +1965,7 @@ class LiveStreamRecorder:
                         else:
                             logger.warning("Intro merge skipped, using original video")
 
-                    # 自动转写功能（录制完成后）
-                    if self.user_config.get("auto_transcribe_after_record", False):
-                        await self._trigger_auto_transcription(save_path)
+                    await self._postprocess_transcript_assets(save_path)
 
                 else:
                     logger.error(
@@ -1794,11 +2030,11 @@ class LiveStreamRecorder:
             ]
         script_command = script_command.strip() + " " + " ".join(params)
 
-        if not self.app.recording_enabled:
+        if not self._recording_enabled():
             logger.info("Application is closing, adding script execution task to background service")
             BackgroundService.get_instance().add_task(self.run_script_sync, script_command)
         else:
-            self.app.page.run_task(self.run_script_async, script_command)
+            self._schedule(self.run_script_async, script_command)
 
         logger.success("Script command execution initiated!")
 
@@ -1891,7 +2127,7 @@ class LiveStreamRecorder:
             self.start_intro_text = f"Recording Start Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
 
             while True:
-                if self.should_stop or self.recording.force_stop or not self.app.recording_enabled:
+                if self.should_stop or self.recording.force_stop or not self._recording_enabled():
                     logger.info(f"Prepare to end direct download: {live_url}")
                     await self.remove_active_recorder()
                     self.recording.is_recording = False
@@ -1921,25 +2157,24 @@ class LiveStreamRecorder:
                     logger.success(f"Direct Downloading Stopped: {record_name}")
                 else:
                     logger.success(f"Direct Downloading Completed: {record_name}")
-                    self.app.page.run_task(self.end_message_push)
+                    self._schedule(self.end_message_push)
 
                 try:
                     self.recording.update({"display_title": display_title})
-                    await self.app.record_card_manager.update_card(self.recording)
-                    self.app.page.pubsub.send_others_on_topic("update", self.recording)
+                    await self._sync_recording_ui()
                 except Exception as e:
                     logger.debug(f"Failed to update UI: {e}")
 
-            if not self.app.recording_enabled:
+            if not self._recording_enabled():
                 self.recording.status_info = RecordingStatus.NOT_RECORDING_SPACE
-                self.app.page.run_task(self.stop_recording_notify)
+                self._schedule(self.stop_recording_notify)
 
             await self.recheck_live_status()
 
             if self.user_config.get("execute_custom_script") and script_command:
                 logger.info("Prepare to execute custom script in the background")
                 try:
-                    self.app.page.run_task(
+                    self._schedule(
                         self.custom_script_execute,
                         script_command,
                         record_name,
@@ -1973,11 +2208,10 @@ class LiveStreamRecorder:
             self.set_recording_error(error_detail)
 
             try:
-                self.app.record_manager.stop_recording(self.recording)
-                await self.app.record_card_manager.update_card(self.recording)
-                self.app.page.pubsub.send_others_on_topic("update", self.recording)
-                await self.app.snack_bar.show_snack_bar(
-                    record_name + " " + self._["record_stream_error"], duration=2000
+                self._stop_recording()
+                await self._sync_recording_ui(
+                    message=record_name + " " + self._["record_stream_error"],
+                    duration=2000,
                 )
             except Exception as e:
                 logger.debug(f"Failed to update UI: {e}")
@@ -1986,7 +2220,12 @@ class LiveStreamRecorder:
             self.recording.record_url = None
 
     async def stop_recording_notify(self):
-        if desktop_notify.should_push_notification(self.app):
+        if self.context and self.context.should_push_desktop_notification():
+            self.context.send_desktop_notification(
+                title=self._["notify"],
+                message=self.recording.streamer_name + ' | ' + self._["live_recording_stopped_message"],
+            )
+        elif desktop_notify.should_push_notification(self.app):
             desktop_notify.send_notification(
                 title=self._["notify"],
                 message=self.recording.streamer_name + ' | ' + self._["live_recording_stopped_message"],
@@ -1997,7 +2236,7 @@ class LiveStreamRecorder:
         msg_manager = message_pusher.MessagePusher(self.settings)
         user_config = self.settings.user_config
 
-        if (self.app.recording_enabled and msg_manager.should_push_message(
+        if (self._recording_enabled() and msg_manager.should_push_message(
                 self.settings, self.recording, check_manually_stopped=True, message_type='end') and
                 not self.recording.notified_live_end):
             self.recording.notified_live_end = True
@@ -2012,7 +2251,7 @@ class LiveStreamRecorder:
             msg_title = user_config.get("custom_notification_title").strip()
             msg_title = msg_title or self._["status_notify"]
 
-            self.app.page.run_task(msg_manager.push_messages, msg_title, push_content)
+            self._schedule(msg_manager.push_messages, msg_title, push_content)
 
     def request_stop(self):
         logger.info(f"Stop requested for recorder: {self.recording.url}, rec_id: {self.recording.rec_id}")

@@ -2,6 +2,7 @@ import asyncio
 import os
 import queue
 import threading
+import time
 
 from ...utils.logger import logger
 
@@ -22,6 +23,7 @@ class BackgroundService:
         self.task_queue = queue.Queue()
         self.is_running = False
         self.worker_thread = None
+        self._idle_shutdown_seconds = 2.0
         # 添加线程锁保护共享资源
         if BackgroundService._lock is None:
             BackgroundService._lock = threading.Lock()
@@ -35,16 +37,36 @@ class BackgroundService:
             self.start()
 
     def start(self):
-        if self.is_running:
-            return
+        with BackgroundService._lock:
+            if self.is_running:
+                return
 
-        self.is_running = True
-        self.worker_thread = threading.Thread(target=self._process_tasks, daemon=False)
-        self.worker_thread.start()
-        logger.info("Background service started")
+            if self.worker_thread and self.worker_thread.is_alive():
+                self.is_running = True
+                return
+
+            self.is_running = True
+            # 守护线程保证应用退出时不会因为后台收尾任务卡住整个进程。
+            # stop(wait=True) 仍会优先尝试优雅等待已入队任务完成。
+            self.worker_thread = threading.Thread(target=self._process_tasks, daemon=True)
+            self.worker_thread.start()
+            logger.info("Background service started")
+
+    def stop(self, wait: bool = True, timeout: float = 600.0):
+        """停止后台任务线程，已入队任务会继续执行直到队列清空。"""
+        with BackgroundService._lock:
+            self.is_running = False
+            worker_thread = self.worker_thread
+
+        if wait and worker_thread and worker_thread.is_alive():
+            worker_thread.join(timeout=timeout)
+            if worker_thread.is_alive():
+                logger.warning("Background service did not stop within timeout")
 
     def _process_tasks(self):
         """处理后台任务队列"""
+        last_activity_time = time.monotonic()
+
         while self.is_running or not self.task_queue.empty():
             task_func = None
             args = None
@@ -53,8 +75,14 @@ class BackgroundService:
             try:
                 # 使用超时的 get，允许检查 is_running 标志
                 task_func, args, kwargs = self.task_queue.get(timeout=0.5)
+                last_activity_time = time.monotonic()
             except queue.Empty:
-                # 队列为空，继续循环
+                if not self.is_running and self.task_queue.empty():
+                    break
+
+                if self.is_running and self.task_queue.empty():
+                    if time.monotonic() - last_activity_time >= self._idle_shutdown_seconds:
+                        self.is_running = False
                 continue
 
             try:
@@ -78,8 +106,13 @@ class BackgroundService:
                 # 标记任务完成
                 self.task_queue.task_done()
 
+            # 队列清空后自动退出，避免线程常驻阻塞进程退出
+            if self.task_queue.empty() and self.is_running:
+                last_activity_time = time.monotonic()
+
         logger.info("All background tasks completed, service stopped")
         self.is_running = False
+        self.worker_thread = None
 
 
 class AsyncProcessManager:

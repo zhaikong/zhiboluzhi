@@ -1,7 +1,15 @@
 import streamget
+from urllib.parse import urlsplit, urlunsplit
 
 from ....utils.utils import trace_error_decorator
 from .base import PlatformHandler, StreamData
+
+
+def _strip_query_and_fragment(live_url: str) -> str:
+    parts = urlsplit(live_url.strip())
+    if not parts.scheme or not parts.netloc:
+        return live_url.strip()
+    return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
 
 
 class CustomHandler(PlatformHandler):
@@ -44,6 +52,7 @@ class DouyinHandler(PlatformHandler):
         """
         Fetch stream information for a Douyin live URL.
         """
+        live_url = _strip_query_and_fragment(live_url)
         if not self.live_stream:
             self.live_stream = streamget.DouyinLiveStream(proxy_addr=self.proxy, cookies=self.cookies)
 
@@ -90,9 +99,9 @@ class KuaishouHandler(PlatformHandler):
 
     @trace_error_decorator
     async def get_stream_info(self, live_url: str) -> StreamData:
-        # 验证快手 URL 格式 - 支持 .com 和 .cn 域名
         import re
-        pattern = r'https://live\.kuaishou\.(?:com|cn)/u/\w+'
+        live_url = _strip_query_and_fragment(live_url)
+        pattern = r'https://live\.kuaishou\.(?:com|cn)/u/[\w\-]+'
         if not re.match(pattern, live_url):
             raise Exception(
                 f"无效的快手直播间 URL: {live_url}\n"

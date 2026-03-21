@@ -158,10 +158,7 @@ themes/            # Light/dark mode
 
 ### Audio Recording
 
-- **Default (v1.1.1+):** FFmpeg directly records live stream audio using explicit stream mapping (`-map 0:v -map 0:a`)
-- **External Audio Merge (Optional):** OBS/Bandicam recorded audio can be merged. Configured via `.env`:
-  - `audio_record_output_dir=C:/path/to/audio`
-  - `external_audio_merge_enabled=true`
+- FFmpeg directly records live stream audio using explicit stream mapping (`-map 0:v -map 0:a`).
 
 ### Time Proof Intro Videos
 
@@ -187,7 +184,7 @@ themes/            # Light/dark mode
 
 - **`vendor/streamget/`** - Stream fetching library (NOT on PyPI, must exist)
 - **`tools/ffmpeg/`** - FFmpeg binaries
-- **`tools/node/`** - Node.js runtime (for Playwright in interaction recording)
+- **`tools/node/`** - Node.js runtime (for `PyExecJS` / `streamget` signing helpers). On Windows we ship a portable Node.
 
 ---
 
@@ -196,7 +193,7 @@ themes/            # Light/dark mode
 - System tray (`app/lifecycle/tray_manager.py`)
 - Toast notifications
 - Device fingerprint via registry (`HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Cryptography\MachineGuid`)
-- WASAPI Loopback audio recording for interaction取证
+- (Deprecated) WASAPI Loopback audio recording for interaction recording was removed from the product scope on 2026-03-21.
 
 ---
 

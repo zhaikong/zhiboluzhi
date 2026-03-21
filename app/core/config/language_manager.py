@@ -19,10 +19,10 @@ class LanguageManager:
         """
         Initialize the LanguageManager with settings and load the language configuration.
         """
-        config_manager = ConfigManager(self.app.run_path)
+        config_manager = ConfigManager(self.app.run_path, resource_path=self.app.resource_path)
         logger.info(f"Language Code: {self.app.settings.language_code}")
         i18n_filename = f"{self.app.settings.language_code}.json"
-        i18n_file_path = os.path.join(self.app.run_path, "locales", i18n_filename)
+        i18n_file_path = os.path.join(self.app.resource_path, "locales", i18n_filename)
         self.language = config_manager.load_i18n_config(i18n_file_path)
         return self.language
 

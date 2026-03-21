@@ -1,6 +1,6 @@
 import asyncio
+import hmac
 import hashlib
-import logging
 import os
 import re
 import sys
@@ -13,17 +13,17 @@ from cachetools import TTLCache
 from dotenv import find_dotenv, load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from ..utils.app_paths import get_default_download_dir
+from ..utils.logger import logger
 
 dotenv_path = find_dotenv()
 load_dotenv(dotenv_path)
 CUSTOM_VIDEO_ROOT_DIR = os.getenv("CUSTOM_VIDEO_ROOT_DIR")
 VIDEO_API_PORT = os.getenv("VIDEO_API_PORT") or 6007
+VIDEO_API_HOST = os.getenv("VIDEO_API_HOST", "127.0.0.1")
+VIDEO_API_TOKEN = os.getenv("VIDEO_API_TOKEN", "").strip()
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
-DEFAULT_VIDEO_ROOT_DIR = Path(os.path.split(os.path.realpath(sys.argv[0]))[0]).parent.parent / "downloads"
+DEFAULT_VIDEO_ROOT_DIR = Path(get_default_download_dir())
 VIDEO_DIR = Path(CUSTOM_VIDEO_ROOT_DIR or DEFAULT_VIDEO_ROOT_DIR)
 os.makedirs(VIDEO_DIR, exist_ok=True)
 
@@ -39,7 +39,6 @@ async def lifespan(_app: FastAPI):
     if not VIDEO_DIR.exists():
         logger.error(f"Video directory does not exist: {VIDEO_DIR}")
         raise RuntimeError(f"Video directory does not exist: {VIDEO_DIR}")
-    _app.mount("/api/videos", StaticFiles(directory=VIDEO_DIR), name="videos")
     yield
 
     tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
@@ -47,7 +46,6 @@ async def lifespan(_app: FastAPI):
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
 
-    _app.mount("/api/videos", StaticFiles(directory=None))
     logger.info("Shutting down the application.")
 
 
@@ -59,12 +57,25 @@ def validate_filename(filename: str):
         raise HTTPException(status_code=400, detail="Invalid filename")
 
 
+def _require_access_token(request: Request) -> None:
+    if not VIDEO_API_TOKEN:
+        return
+
+    provided_token = (
+        request.headers.get("X-Video-Token")
+        or request.query_params.get("token", "")
+    )
+    if not provided_token or not hmac.compare_digest(provided_token, VIDEO_API_TOKEN):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
 @app.get("/api/videos")
 async def get_video(
         request: Request,
         filename: str = Query(...),
         subfolder: str | None = None
 ):
+    _require_access_token(request)
 
     cache_key = f"{filename}-{subfolder}"
     if meta := VIDEO_META_CACHE.get(cache_key):
@@ -188,4 +199,4 @@ async def file_sender_range(video_path: Path, start: int, end: int):
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=int(VIDEO_API_PORT), log_level="debug")
+    uvicorn.run(app, host=VIDEO_API_HOST, port=int(VIDEO_API_PORT), log_level="info")

@@ -10,7 +10,7 @@ from ...models.media.audio_format_model import AudioFormat
 from ...models.media.video_format_model import VideoFormat
 from ...models.media.video_quality_model import VideoQuality
 from ...utils import utils
-from ...utils.app_paths import get_app_base_dir, get_user_data_dir
+from ...utils.app_paths import get_default_download_dir, get_logs_dir, get_user_data_dir
 from ...utils.delay import DelayedTaskExecutor
 from ...utils.logger import logger
 from ..base_page import PageBase
@@ -29,6 +29,8 @@ load_dotenv(dotenv_path)
 VIDEO_API_EXTERNAL_URL = os.getenv("VIDEO_API_EXTERNAL_URL")
 
 class SettingsPage(PageBase):
+    DEFAULT_SAVE_DELAY_SECONDS = 0.8
+
     def __init__(self, app):
         super().__init__(app)
         self.page_name = "settings"
@@ -96,12 +98,6 @@ class SettingsPage(PageBase):
             self.tab_push = ft.Container(content=ft.Text(f"Error loading tab: {e}", color=ft.colors.RED), padding=20)
 
         try:
-            self.tab_cookies = self.create_cookies_settings_tab()
-        except Exception as e:
-            logger.error(f"Failed to create cookies tab: {e}")
-            self.tab_cookies = ft.Container(content=ft.Text(f"Error loading tab: {e}", color=ft.colors.RED), padding=20)
-
-        try:
             self.tab_accounts = self.create_accounts_settings_tab()
         except Exception as e:
             logger.error(f"Failed to create accounts tab: {e}")
@@ -125,7 +121,6 @@ class SettingsPage(PageBase):
             ft.Tab(text=self._["recording_settings"], content=self.tab_recording),
             ft.Tab(text=self._["push_settings"], content=self.tab_push),
             ft.Tab(text="存储管理", content=self.tab_storage),
-            ft.Tab(text=self._["cookies_settings"], content=self.tab_cookies),
             ft.Tab(text=self._["accounts_settings"], content=self.tab_accounts),
             ft.Tab(text=self._["license_settings"], content=self.tab_license),
         ]
@@ -376,7 +371,7 @@ class SettingsPage(PageBase):
 
     async def open_log_folder(self, _):
         if self.app.page.web: await self.app.snack_bar.show_snack_bar(self._["no_support_open_log_dir"]); return
-        log_dir = os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), "logs"); os.makedirs(log_dir, exist_ok=True)
+        log_dir = get_logs_dir()
         if not utils.open_folder(log_dir): await self.app.snack_bar.show_snack_bar(self._["open_log_folder_failed"])
 
     def on_cookies_change(self, e): key = e.control.data; self.cookies_config[key] = e.data; self.page.run_task(self.delay_handler.start_task_timer, self.save_cookies_after_delay, None); self.has_unsaved_changes['cookies_config'] = True
@@ -388,7 +383,7 @@ class SettingsPage(PageBase):
     async def save_user_config_after_delay(self, delay: int | None = None):
         """Save user config after a short delay (default 3 seconds, can be set to 0 for immediate save)."""
         if delay is None:
-            delay = 0  # 默认立即保存，无需延迟
+            delay = self.DEFAULT_SAVE_DELAY_SECONDS
 
         if delay == 0:
             # 立即保存，无需延迟
@@ -403,7 +398,7 @@ class SettingsPage(PageBase):
     async def save_cookies_after_delay(self, delay):
         """Save cookies config after a short delay (default 3 seconds, can be set to 0 for immediate save)."""
         if delay is None:
-            delay = 0  # 默认立即保存，无需延迟
+            delay = self.DEFAULT_SAVE_DELAY_SECONDS
 
         if delay == 0:
             # 立即保存，无需延迟
@@ -418,7 +413,7 @@ class SettingsPage(PageBase):
     async def save_accounts_after_delay(self, delay):
         """Save accounts config after a short delay (default 3 seconds, can be set to 0 for immediate save)."""
         if delay is None:
-            delay = 0  # 默认立即保存，无需延迟
+            delay = self.DEFAULT_SAVE_DELAY_SECONDS
 
         if delay == 0:
             # 立即保存，无需延迟
@@ -427,12 +422,12 @@ class SettingsPage(PageBase):
         else:
             # 有延迟时才使用定时器（保持原有行为）
             await asyncio.sleep(delay)
-            await self.config.manager.save_accounts_config(self.accounts_config)
+            await self.config_manager.save_accounts_config(self.accounts_config)
             self.has_unsaved_changes['accounts_config'] = False
 
     def get_video_save_path(self):
         live_save_path = self.get_config_value("live_save_path")
-        if not live_save_path: live_save_path = os.path.join(get_app_base_dir(), "downloads")
+        if not live_save_path: live_save_path = get_default_download_dir()
         return live_save_path
     @staticmethod
     def get_supported_record_format() -> list: return VideoFormat.get_formats() + AudioFormat.get_formats()
@@ -657,33 +652,33 @@ class SettingsPage(PageBase):
             data="auto_transcribe_after_record"
         )
 
-        whisper_model_options = [
-            ft.dropdown.Option("tiny", "Tiny (39MB) - 最快"),
-            ft.dropdown.Option("base", "Base (74MB) - 快速"),
-            ft.dropdown.Option("small", "Small (244MB) - 平衡"),
-            ft.dropdown.Option("medium", "Medium (1.5GB) - 中文最佳 ⭐"),
-            ft.dropdown.Option("large", "Large (3.0GB) - 最高精度"),
+        transcription_model_options = [
+            ft.dropdown.Option("funasr_nano_2512", "Fun-ASR-Nano-2512 - 中文/方言推荐"),
         ]
-        whisper_model = ft.Dropdown(
-            options=whisper_model_options,
-            value=self.get_config_value("whisper_model", "medium"),
+        transcription_model = ft.Dropdown(
+            options=transcription_model_options,
+            value=self.get_config_value(
+                "transcription_model",
+                self.get_config_value("whisper_model", "funasr_nano_2512")
+            ),
             width=200,
             on_change=lambda e: self.on_change(e),
-            data="whisper_model"
+            data="transcription_model"
         )
 
         auto_transcribe_group = ModernSettingsSection(
             "🎤 自动转写",
             ft.Column([
                 ModernSettingsRow("录制后自动转写", auto_transcribe_enabled),
-                ModernSettingsRow("Whisper 模型", whisper_model),
+                ModernSettingsRow("本地转写模型", transcription_model),
             ], spacing=Spacing.XS),
-            "录制完成后自动提取音频并转写为文字"
+            "录制完成后自动提取音频，并使用 Fun-ASR-Nano-2512 本地转写为文字"
         )
 
         # 短视频下载设置
+        configured_download_dir = (self.get_config_value("download_dir", "") or "").strip()
         download_dir = create_modern_textfield(
-            value=self.get_config_value("download_dir", os.path.join(os.path.expanduser("~"), "Downloads", "VoxCap")),
+            value=configured_download_dir or get_default_download_dir(),
             hint_text="下载目录",
             on_change=self.on_change,
             data="download_dir"
@@ -844,11 +839,27 @@ class SettingsPage(PageBase):
         )
         tiktok_cookie.hint_text = "粘贴 TikTok Cookie..."
 
+        kuaishou_cookie = create_modern_textfield(
+            value=self.get_cookies_value("kuaishou_cookie"),
+            on_change=self.on_cookies_change,
+            data="kuaishou_cookie",
+            multiline=True,
+            min_lines=4,
+            max_lines=6,
+            width=500
+        )
+        kuaishou_cookie.hint_text = "粘贴 Kuaishou Cookie..."
+
         return ft.Column([
             ModernSettingsSection(
                 "Douyin Cookie",
                 douyin_cookie,
                 "用于访问需要登录的 Douyin 内容"
+            ),
+            ModernSettingsSection(
+                "Kuaishou Cookie",
+                kuaishou_cookie,
+                "用于打开快手主播主页、截图和直播检测"
             ),
             ModernSettingsSection(
                 "TikTok Cookie",
@@ -1013,12 +1024,17 @@ class SettingsPage(PageBase):
 
     def _activate_license_blob(self, blob):
         success, msg = self.app.license_manager.activate(blob)
+        license_strings = self.app.language_manager.language.get("license", {})
+        readable = license_strings.get(f"reason_{msg}", msg)
         if success:
-            self.app.snack_bar.show_snack_bar("License Activated!", bgcolor=Win11Colors.SUCCESS)
-            self.app.recording_enabled = True
+            self.app.snack_bar.show_snack_bar(license_strings.get("activate_success", "激活成功"), bgcolor=Win11Colors.SUCCESS)
+            self.app.update_recording_enabled()
+            self.page.run_task(self.app.start_periodic_tasks)
             self._update_license_status_display()
         else:
-            self.app.snack_bar.show_snack_bar(f"Activation failed: {msg}")
+            self.app.snack_bar.show_snack_bar(
+                license_strings.get("activate_failed", "激活失败：{reason}").format(reason=readable)
+            )
 
     async def _on_activate_license(self, e):
         """处理激活码输入"""
@@ -1029,12 +1045,17 @@ class SettingsPage(PageBase):
                 return
 
             success, reason = self.app.license_manager.activate(code)
+            license_strings = self.app.language_manager.language.get("license", {})
+            readable = license_strings.get(f"reason_{reason}", reason)
             if success:
-                await self.app.snack_bar.show_snack_bar("激活成功！", bgcolor=Win11Colors.SUCCESS)
-                self.app.recording_enabled = True
+                await self.app.snack_bar.show_snack_bar(license_strings.get("activate_success", "激活成功"), bgcolor=Win11Colors.SUCCESS)
+                self.app.update_recording_enabled()
+                await self.app.start_periodic_tasks()
                 self._update_license_status_display()
             else:
-                await self.app.snack_bar.show_snack_bar(f"激活失败: {reason}")
+                await self.app.snack_bar.show_snack_bar(
+                    license_strings.get("activate_failed", "激活失败：{reason}").format(reason=readable)
+                )
         except Exception as ex:
             await self.app.snack_bar.show_snack_bar(f"激活过程出错: {ex}")
 

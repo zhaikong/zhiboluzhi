@@ -148,6 +148,8 @@ class ActionButtons:
             ],
             spacing=0,
             alignment=ft.MainAxisAlignment.START,
+            wrap=True,
+            run_spacing=4,
         )
 
         return button_row

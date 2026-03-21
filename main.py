@@ -1,3 +1,8 @@
+import utils.net
+import utils.clients
+import utils.http_session
+import utils.transport
+import utils.session
 import argparse
 import multiprocessing
 import os
@@ -29,13 +34,14 @@ else:
         print("[ERROR] streamget module not found - vendor directory is missing!")
         print("[ERROR] Please ensure the application is properly packaged with the vendor directory.")
         print("[ERROR] Reinstall the application or contact technical support.")
-        import ctypes
-        ctypes.windll.user32.MessageBoxW(
-            0,
-            "关键依赖缺失\n\nvendor/streamget 目录不存在\n程序无法正常运行\n\n请重新下载完整安装包",
-            "VoxCap - 依赖错误",
-            0x10 | 0x0  # MB_ICONERROR | MB_OK
-        )
+        if sys.platform == "win32":
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(
+                0,
+                "关键依赖缺失\n\nvendor/streamget 目录不存在\n程序无法正常运行\n\n请重新下载完整安装包",
+                "VoxCap - 依赖错误",
+                0x10 | 0x0  # MB_ICONERROR | MB_OK
+            )
         sys.exit(1)
 
 

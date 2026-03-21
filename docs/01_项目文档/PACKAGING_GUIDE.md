@@ -12,7 +12,7 @@
 
 ```bash
 flet pack main.py \
-  --distpath dist \
+  --distpath dist/Win版 \
   --product-name "VoxCap" \
   --debug-console "False" \
   --add-data "assets;assets" \
@@ -37,21 +37,24 @@ flet pack main.py \
 
 ```bash
 # 1. 重命名 EXE
-mv dist/main.exe dist/VoxCap.exe
+mv dist/Win版/main.exe dist/Win版/VoxCap.exe
 
 # 2. 复制外部工具
-cp -r tools dist/tools
-cp -r assets dist/assets
-cp -r locales dist/locales
+cp -r tools dist/Win版/tools
+cp -r assets dist/Win版/assets
+cp -r locales dist/Win版/locales
 
 # 3. 复制启动脚本
-cp 启动.bat dist/
+cp 启动.bat dist/Win版/
 
-# 4. 清理配置文件中的绝对路径（重要！）
-python clean_config_for_release.py
+# 4. 净化发布目录（重要！）
+python sanitize_release_package.py dist/Win版/VoxCap
 
-# 5. 创建 ZIP
-powershell -Command "Compress-Archive -Path 'dist\*' -DestinationPath 'VoxCap-Client-v1.0.0.zip' -Force"
+# 5. 生成便携版 ZIP、校验文件和安装器脚本
+python build_release.py --skip-pyinstaller
+
+# 6. 在 Windows 上编译安装器
+platforms\Win版\build_windows_installer.bat
 ```
 
 ---
@@ -68,15 +71,27 @@ powershell -Command "Compress-Archive -Path 'dist\*' -DestinationPath 'VoxCap-Cl
 
 ### 解决方案
 
-使用 `clean_config_for_release.py` 脚本清理配置文件：
+使用 `sanitize_release_package.py` 脚本净化发布目录：
 
 ```bash
-python clean_config_for_release.py
+python sanitize_release_package.py dist/Win版/VoxCap
 ```
 
 **脚本功能**:
-1. 将 `live_save_path` 设为空字符串（应用启动时会自动设置）
-2. 清空 `recordings.json`（用户需要重新添加录制项）
+1. 清空配置中的开发机绝对路径和敏感字段
+2. 清空 `recordings.json` 等运行态配置
+3. 清空 `logs/`、`tools/logs/`、`downloads/` 等发布残留目录
+
+### 一体化发布产物
+
+运行 `python build_release.py` 后，会在 `release/Win版/` 目录生成：
+
+1. `release/Win版/VoxCap-Windows-v<version>-portable.zip` 便携版客户包
+2. `release/Win版/VoxCap-Windows-v<version>-checksums.sha256` 校验文件
+3. `release/Win版/VoxCap-Windows-v<version>-release.json` 发布元数据
+4. `release/Win版/VoxCap-Windows-Installer.iss` Inno Setup 安装器脚本
+
+在 Windows 上安装 Inno Setup 6 后，可直接运行 `platforms\Win版\build_windows_installer.bat` 或 `tools\build_installer.bat` 编译安装器。
 
 ### 应用启动时的路径处理
 
@@ -93,7 +108,8 @@ if needs_override:
 ```
 
 **`get_app_base_dir()` 函数**:
-- 打包后：返回可执行文件所在目录
+- Windows 打包后：返回可执行文件所在目录
+- macOS 打包后：返回用户数据目录
 - 开发模式：返回项目根目录
 
 ---

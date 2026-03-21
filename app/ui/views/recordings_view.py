@@ -22,7 +22,10 @@ class RecordingsPage(PageBase):
     def __init__(self, app):
         super().__init__(app)
         self.page_name = "recordings"
+        self.layout = None
+        self.filter_chips_area = None
         self.recording_card_area = None
+        self.empty_state = None
         self.add_recording_dialog = None
         self.is_grid_view = app.settings.user_config.get("is_grid_view", True)
         self.loading_indicator = None
@@ -42,18 +45,19 @@ class RecordingsPage(PageBase):
         self.loading_indicator = ft.ProgressRing(
             width=30, height=30, stroke_width=3, color=Win11Colors.PRIMARY, visible=False
         )
+        runs_count, child_aspect_ratio = self._get_grid_layout_metrics()
 
         if self.is_grid_view:
             initial_content = ft.GridView(
                 expand=True,
-                runs_count=3,
+                runs_count=runs_count,
                 spacing=16,
                 run_spacing=16,
-                child_aspect_ratio=2.2,
+                child_aspect_ratio=child_aspect_ratio,
                 controls=[]
             )
         else:
-            initial_content = ft.Column(
+            initial_content = ft.ListView(
                 controls=[], spacing=12, expand=True
             )
 
@@ -61,8 +65,46 @@ class RecordingsPage(PageBase):
             content=initial_content,
             expand=True
         )
+        self.empty_state = self._create_empty_state()
         self.add_recording_dialog = RecordingDialog(self.app, self.add_recording)
         self.pubsub_subscribe()
+
+    def _create_empty_state(self):
+        return ft.Container(
+            content=ft.Column(
+                controls=[
+                    ft.Icon(ft.Icons.VIDEO_LIBRARY_OUTLINED, size=44, color=Win11Colors.TEXT_SECONDARY),
+                    ft.Text(
+                        "暂无录制任务",
+                        size=16,
+                        weight=ft.FontWeight.W_600,
+                        color=Win11Colors.TEXT_PRIMARY,
+                    ),
+                    ft.Text(
+                        "已有任务会显示在这里；如果筛选后为空，可切回“全部”查看。",
+                        size=12,
+                        color=Win11Colors.TEXT_SECONDARY,
+                        text_align=ft.TextAlign.CENTER,
+                    ),
+                ],
+                spacing=8,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                alignment=ft.MainAxisAlignment.CENTER,
+            ),
+            padding=ft.padding.symmetric(horizontal=24, vertical=32),
+            alignment=ft.alignment.center,
+            visible=False,
+        )
+
+    def _get_grid_layout_metrics(self) -> tuple[int, float]:
+        width = max(int(getattr(self.page, "width", 0) or 0), 0)
+        if bool(getattr(self.app, "is_mobile", False)) or width <= 900:
+            return 1, 1.65
+        if width <= 1500:
+            return 2, 1.9
+        if width <= 2200:
+            return 3, 2.0
+        return 4, 2.1
 
     async def load(self):
         """Load the recordings page content."""
@@ -74,11 +116,12 @@ class RecordingsPage(PageBase):
 
         try:
             # 使用垂直布局包裹 ToolBar, Filter, Content
-            layout = ft.Column(
+            self.filter_chips_area = self._create_filter_chips_area()
+            self.layout = ft.Column(
                 controls=[
                     self._create_toolbar(),
                     ft.Container(height=Spacing.SM),
-                    self._create_filter_chips_area(),
+                    self.filter_chips_area,
                     ft.Divider(height=1, color=Win11Colors.DIVIDER),
                     self._create_content_area()
                 ],
@@ -86,7 +129,7 @@ class RecordingsPage(PageBase):
                 expand=True
             )
 
-            self.content_area.controls.append(layout)
+            self.content_area.controls.append(self.layout)
             self.app.complete_page.update()
 
             # 强制刷新卡片列表
@@ -120,16 +163,15 @@ class RecordingsPage(PageBase):
         current_controls = current_content.controls if hasattr(current_content, 'controls') else []
 
         if self.is_grid_view:
-            column_width = 350
-            runs_count = max(1, int(self.page.width / column_width))
+            runs_count, child_aspect_ratio = self._get_grid_layout_metrics()
             new_content = ft.GridView(
                 expand=True,
                 runs_count=runs_count,
-                spacing=16, run_spacing=16, child_aspect_ratio=2.2,
+                spacing=16, run_spacing=16, child_aspect_ratio=child_aspect_ratio,
                 controls=current_controls
             )
         else:
-            new_content = ft.Column(
+            new_content = ft.ListView(
                 controls=current_controls, spacing=12, expand=True
             )
 
@@ -234,6 +276,8 @@ class RecordingsPage(PageBase):
                     )
                 ],
                 alignment=ft.MainAxisAlignment.START,
+                wrap=True,
+                run_spacing=Spacing.SM,
             ),
             padding=ft.padding.symmetric(horizontal=Spacing.MD, vertical=Spacing.SM),
         )
@@ -320,15 +364,33 @@ class RecordingsPage(PageBase):
                         platform_dropdown,
                     ], spacing=Spacing.XS),
                 ],
-                vertical_alignment=ft.CrossAxisAlignment.START
+                vertical_alignment=ft.CrossAxisAlignment.START,
+                wrap=True,
+                run_spacing=Spacing.SM,
             ),
             padding=ft.padding.symmetric(horizontal=Spacing.MD, vertical=Spacing.SM),
         )
 
+    def _refresh_filter_chips_area(self):
+        self.filter_chips_area = self._create_filter_chips_area()
+        if self.layout and len(self.layout.controls) > 2:
+            self.layout.controls[2] = self.filter_chips_area
+            self.layout.update()
+
+    def refresh_recording_empty_state(self):
+        if not self.empty_state:
+            return
+
+        controls = getattr(self.recording_card_area.content, "controls", []) or []
+        visible_count = sum(1 for control in controls if getattr(control, "visible", True))
+        self.empty_state.visible = visible_count == 0
+        try:
+            self.empty_state.update()
+        except Exception:
+            pass
+
     async def apply_filter(self):
-        # 更新 filter area
-        if len(self.content_area.controls) > 2:
-             self.content_area.controls[2] = self._create_filter_chips_area()
+        self._refresh_filter_chips_area()
 
         cards_obj = self.app.record_card_manager.cards_obj
         recordings = self.app.record_manager.recordings
@@ -341,7 +403,17 @@ class RecordingsPage(PageBase):
             platform_visible = RecordingFilters.get_platform_filter_result(recording, self.current_platform_filter)
             card_info["card"].visible = status_visible and platform_visible
 
-        self.content_area.update()
+        self.refresh_recording_empty_state()
+        total_cards = len(getattr(self.recording_card_area.content, "controls", []) or [])
+        visible_cards = sum(
+            1 for card in getattr(self.recording_card_area.content, "controls", []) or []
+            if getattr(card, "visible", True)
+        )
+        logger.info(
+            f"Recordings page filter applied: total={total_cards} "
+            f"visible={visible_cards} filter={self.current_filter} "
+            f"platform={self.current_platform_filter}"
+        )
         self.recording_card_area.update()
 
     def _create_content_area(self):
@@ -349,17 +421,13 @@ class RecordingsPage(PageBase):
             content=ft.Column(
                 controls=[
                     ft.Container(
-                        content=ft.Column([
-                            ft.Container(
-                                content=self.loading_indicator,
-                                alignment=ft.alignment.center
-                            ),
-                            self.recording_card_area,
-                        ], spacing=0),
-                        expand=True
+                        content=self.loading_indicator,
+                        alignment=ft.alignment.center
                     ),
+                    self.empty_state,
+                    self.recording_card_area,
                 ],
-                scroll=ft.ScrollMode.AUTO,
+                spacing=Spacing.SM,
                 expand=True
             ),
             expand=True,
@@ -407,6 +475,7 @@ class RecordingsPage(PageBase):
             for card_info in cards_obj.values():
                 card_info["card"].visible = card_info["card"].key in filtered_ids
                 card_info["card"].update()
+            self.refresh_recording_empty_state()
             if not filtered_ids:
                 await self.app.snack_bar.show_snack_bar(self._["not_search_result"], duration=2000)
             return filtered_ids
@@ -441,7 +510,13 @@ class RecordingsPage(PageBase):
                 self.recording_card_area.content.controls.append(card)
                 self.app.record_card_manager.cards_obj[recording.rec_id]["card"] = card
 
+        logger.info(
+            f"Recordings page cards prepared: existing={len(existing_cards)} "
+            f"new={len(cards_to_create)} "
+            f"total={len(getattr(self.recording_card_area.content, 'controls', []) or [])}"
+        )
         self.loading_indicator.visible = False; self.loading_indicator.update()
+        self.refresh_recording_empty_state()
         self.recording_card_area.update()
         if not RecordingManager.is_periodic_task_running():
             self.page.run_task(self.app.record_manager.setup_periodic_live_check, self.app.record_manager.loop_time_seconds)
@@ -467,6 +542,7 @@ class RecordingsPage(PageBase):
                     scheduled_start_time=recording_info["scheduled_start_time"], monitor_hours=recording_info["monitor_hours"],
                     recording_dir=recording_info["recording_dir"], enabled_message_push=recording_info["enabled_message_push"],
                     only_notify_no_record=recording_info["only_notify_no_record"], flv_use_direct_download=recording_info["flv_use_direct_download"],
+                    streamer_page_url=recording_info.get("streamer_page_url"),
                 )
             else:
                 recording = Recording(
@@ -477,6 +553,7 @@ class RecordingsPage(PageBase):
                     scheduled_recording=user_config.get("scheduled_recording", False), scheduled_start_time=user_config.get("scheduled_start_time"),
                     monitor_hours=user_config.get("monitor_hours"), recording_dir=None, enabled_message_push=False,
                     only_notify_no_record=user_config.get("only_notify_no_record"), flv_use_direct_download=user_config.get("flv_use_direct_download"),
+                    streamer_page_url=recording_info.get("streamer_page_url"),
                 )
             platform, platform_key = get_platform_info(recording.url)
             if platform and platform_key: recording.platform = platform; recording.platform_key = platform_key
@@ -496,9 +573,8 @@ class RecordingsPage(PageBase):
                 self.app.record_card_manager.cards_obj[recording.rec_id]["card"] = card
             self.app.page.pubsub.send_others_on_topic("add", recording)
             self.recording_card_area.update()
-            if len(self.content_area.controls) > 2:
-                self.content_area.controls[2] = self._create_filter_chips_area()
-                self.content_area.update()
+            self.refresh_recording_empty_state()
+            self._refresh_filter_chips_area()
             await self.app.snack_bar.show_snack_bar(self._["add_recording_success_tip"], bgcolor=Win11Colors.SUCCESS)
 
     async def search_on_click(self, _e):
@@ -515,16 +591,23 @@ class RecordingsPage(PageBase):
         for card_id, card in cards_obj.items():
             if card_id not in new_ids: to_remove.append(card); continue
             if card_id in selected_cards: selected_cards[card_id].selected = False; card["card"].content.bgcolor = None; card["card"].update()
-        for card in to_remove: card_key = card["card"].key; cards_obj.pop(card_key, None); self.recording_card_area.controls.remove(card["card"])
+        for card in to_remove:
+            card_key = card["card"].key
+            cards_obj.pop(card_key, None)
+            if card["card"] in self.recording_card_area.content.controls:
+                self.recording_card_area.content.controls.remove(card["card"])
         await self.show_all_cards();
-        if len(self.content_area.controls) > 2: self.content_area.controls[2] = self._create_filter_chips_area(); self.content_area.update()
+        self._refresh_filter_chips_area()
         self.loading_indicator.visible = False; self.loading_indicator.update()
         await self.app.snack_bar.show_snack_bar(self._["refresh_success_tip"], bgcolor=Win11Colors.SUCCESS)
 
     async def start_monitor_recordings_on_click(self, _):
         if not self.app.ensure_can_record(): return
         await self.app.record_manager.check_free_space()
-        if self.app.recording_enabled: await self.app.record_manager.start_monitor_recordings(); await self.app.snack_bar.show_snack_bar(self._["start_recording_success_tip"], bgcolor=Win11Colors.SUCCESS)
+        if self.app.recording_enabled:
+            await self.app.snack_bar.show_snack_bar("正在批量启动监控，请稍候...", duration=1200)
+            await self.app.record_manager.start_monitor_recordings()
+            await self.app.snack_bar.show_snack_bar(self._["start_recording_success_tip"], bgcolor=Win11Colors.SUCCESS)
     async def stop_monitor_recordings_on_click(self, _):
         await self.app.record_manager.stop_monitor_recordings(); await self.app.snack_bar.show_snack_bar(self._["stop_recording_success_tip"])
     async def delete_monitor_recordings_on_click(self, _):
@@ -533,7 +616,7 @@ class RecordingsPage(PageBase):
         async def confirm_dlg(_):
             if selected_recordings: await self.app.record_manager.stop_monitor_recordings(selected_recordings); await self.app.record_manager.delete_recording_cards(selected_recordings)
             else: await self.app.record_manager.stop_monitor_recordings(self.app.record_manager.recordings); await self.app.record_manager.clear_all_recordings(); await self.delete_all_recording_cards(); self.app.page.pubsub.send_others_on_topic("delete_all", None)
-            if len(self.content_area.controls) > 2: self.content_area.controls[2] = self._create_filter_chips_area(); self.content_area.update()
+            self._refresh_filter_chips_area()
             self.recording_card_area.update(); await self.app.snack_bar.show_snack_bar(self._["delete_recording_success_tip"], bgcolor=Win11Colors.SUCCESS, duration=2000); await close_dialog(None)
         async def close_dialog(_): batch_delete_alert_dialog.open = False; batch_delete_alert_dialog.update()
         batch_delete_alert_dialog = ft.AlertDialog(title=ft.Text(self._["confirm"]), content=ft.Text(tips), actions=[ft.TextButton(text=self._["cancel"], on_click=close_dialog), ft.TextButton(text=self._["sure"], on_click=confirm_dlg)], actions_alignment=ft.MainAxisAlignment.END, modal=False)
@@ -541,7 +624,8 @@ class RecordingsPage(PageBase):
 
     async def delete_all_recording_cards(self):
         self.recording_card_area.content.controls.clear(); self.recording_card_area.update(); self.app.record_card_manager.cards_obj = {}; self.current_platform_filter = "all"
-        if len(self.content_area.controls) > 2: self.content_area.controls[2] = self._create_filter_chips_area(); self.content_area.update()
+        self.refresh_recording_empty_state()
+        self._refresh_filter_chips_area()
     async def subscribe_del_all_cards(self, *_): await self.delete_all_recording_cards()
     async def subscribe_add_cards(self, _, recording: Recording):
         self.loading_indicator.visible = True; self.loading_indicator.update()
@@ -550,13 +634,12 @@ class RecordingsPage(PageBase):
             recording.scheduled_time_range = await self.app.record_manager.get_scheduled_time_range(recording.scheduled_start_time, recording.monitor_hours)
             self.recording_card_area.content.controls.append(card); self.app.record_card_manager.cards_obj[recording.rec_id]["card"] = card
             self.loading_indicator.visible = False; self.loading_indicator.update(); self.recording_card_area.update()
-            if len(self.content_area.controls) > 2: self.content_area.controls[2] = self._create_filter_chips_area(); self.content_area.update()
+            self.refresh_recording_empty_state()
+            self._refresh_filter_chips_area()
     async def update_grid_layout(self, _): self.page.run_task(self.recalculate_grid_columns)
     async def recalculate_grid_columns(self):
         if not self.is_grid_view: return
-        column_width = 250 if self.app.is_mobile else 350
-        child_aspect_ratio = 2.5 if self.app.is_mobile else 2.2
-        runs_count = max(1, int(self.page.width / column_width))
+        runs_count, child_aspect_ratio = self._get_grid_layout_metrics()
         if isinstance(self.recording_card_area.content, ft.GridView):
             grid_view = self.recording_card_area.content; grid_view.runs_count = runs_count; grid_view.child_aspect_ratio = child_aspect_ratio
             if self.app.is_mobile: grid_view.spacing = 5; grid_view.run_spacing = 5

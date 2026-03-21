@@ -52,7 +52,9 @@ class UpdateChecker:
         
     def _get_current_version(self) -> str:
         try:
-            config_path = os.path.join(self.app.run_path, "config", "version.json")
+            config_path = os.path.join(self.app.resource_path, "config", "version.json")
+            if not os.path.exists(config_path):
+                config_path = os.path.join(self.app.run_path, "config", "version.json")
             with open(config_path, encoding="utf-8") as f:
                 version_data = json.load(f)
                 return version_data["version_updates"][0]["version"]

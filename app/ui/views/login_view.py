@@ -16,6 +16,7 @@ class LoginPage:
         app = auth_manager.app
         language = app.language_manager.language
         self._ = language.get("login_page", {})
+        login_tip = getattr(auth_manager, "login_tip_override", None) or self._["default_account_tip"]
 
         self.page.title = self._["login_title"]
 
@@ -108,7 +109,7 @@ class LoginPage:
                 self.login_button,
                 ft.Container(height=10),
                 ft.Text(
-                    self._["default_account_tip"],
+                    login_tip,
                     size=12,
                     color="#999999",
                     text_align=ft.TextAlign.CENTER,

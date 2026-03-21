@@ -1,4 +1,5 @@
 import asyncio
+import os
 import os.path
 
 import flet as ft
@@ -61,7 +62,7 @@ class RecordingCardManager:
             icon=self.get_icon_for_recording_state(recording),
             tooltip=self.get_tip_for_recording_state(recording),
             on_click=lambda e, rec=recording: self.app.page.run_task(self.recording_button_on_click, e, rec),
-            icon_size=18,
+            icon_size=16,
             padding=0,
         )
 
@@ -69,7 +70,7 @@ class RecordingCardManager:
             icon=ft.Icons.EDIT,
             tooltip=self._["edit_record_config"],
             on_click=lambda e, rec=recording: self.app.page.run_task(self.edit_recording_button_click, e, rec),
-            icon_size=18,
+            icon_size=16,
             padding=0,
         )
 
@@ -77,7 +78,15 @@ class RecordingCardManager:
             icon=ft.Icons.VIDEO_LIBRARY,
             tooltip=self._["preview_video"],
             on_click=lambda e, rec=recording: self.app.page.run_task(self.preview_video_button_on_click, e, rec),
-            icon_size=18,
+            icon_size=16,
+            padding=0,
+        )
+
+        transcribe_button = ft.IconButton(
+            icon=ft.Icons.SUBTITLES,
+            tooltip=self._.get("transcribe_media", "转文字"),
+            on_click=lambda e, rec=recording: self.app.page.run_task(self.transcribe_media_button_on_click, e, rec),
+            icon_size=16,
             padding=0,
         )
 
@@ -85,7 +94,7 @@ class RecordingCardManager:
             icon=self.get_icon_for_monitor_state(recording),
             tooltip=self.get_tip_for_monitor_state(recording),
             on_click=lambda e, rec=recording: self.app.page.run_task(self.monitor_button_on_click, e, rec),
-            icon_size=18,
+            icon_size=16,
             padding=0,
         )
 
@@ -93,7 +102,7 @@ class RecordingCardManager:
             icon=ft.Icons.DELETE,
             tooltip=self._["delete_monitor"],
             on_click=lambda e, rec=recording: self.app.page.run_task(self.recording_delete_button_click, e, rec),
-            icon_size=18,
+            icon_size=16,
             padding=0,
         )
 
@@ -113,14 +122,14 @@ class RecordingCardManager:
             icon=ft.Icons.FOLDER,
             tooltip=self._["open_folder"],
             on_click=lambda e, rec=recording: self.app.page.run_task(self.recording_dir_button_on_click, e, rec),
-            icon_size=18,
+            icon_size=16,
             padding=0,
         )
         recording_info_button = ft.IconButton(
             icon=ft.Icons.INFO,
             tooltip=self._["recording_info"],
             on_click=lambda e, rec=recording: self.app.page.run_task(self.recording_info_button_on_click, e, rec),
-            icon_size=18,
+            icon_size=16,
             padding=0,
         )
         speed_text_label = ft.Text(speed, size=12)
@@ -143,14 +152,15 @@ class RecordingCardManager:
                     ft.Row(
                         [
                             record_button,
+                            monitor_button,
                             open_folder_button,
-                            recording_info_button,
                             preview_button,
+                            transcribe_button,
+                            recording_info_button,
                             edit_button,
                             delete_button,
-                            monitor_button,
                         ],
-                        spacing=0,
+                        spacing=2,
                         alignment=ft.MainAxisAlignment.START,
                     ),
                 ],
@@ -172,6 +182,7 @@ class RecordingCardManager:
             "speed_label": speed_text_label,
             "record_button": record_button,
             "open_folder_button": open_folder_button,
+            "transcribe_button": transcribe_button,
             "recording_info_button": recording_info_button,
             "edit_button": edit_button,
             "monitor_button": monitor_button,
@@ -212,7 +223,7 @@ class RecordingCardManager:
             bgcolor=config["bgcolor"],
             border_radius=5,
             padding=5,
-            width=60,
+            width=54,
             height=26,
             alignment=ft.alignment.center,
         )
@@ -281,26 +292,10 @@ class RecordingCardManager:
             return
 
         if recording.monitor_status:
-            recording.update(
-                {
-                    "recording": False,
-                    "monitor_status": not recording.monitor_status,
-                    "status_info": RecordingStatus.STOPPED_MONITORING,
-                    "display_title": f"[{self._['monitor_stopped']}] {recording.title}",
-                }
-            )
-            self.app.record_manager.stop_recording(recording, manually_stopped=True)
+            await self.app.record_manager.stop_monitor_recording(recording)
             await self.app.snack_bar.show_snack_bar(self._["stop_monitor_tip"])
         else:
-            recording.update(
-                {
-                    "monitor_status": not recording.monitor_status,
-                    "status_info": RecordingStatus.STATUS_CHECKING,
-                    "display_title": f"{recording.title}",
-                    "showed_checking_status": False,
-                }
-            )
-            self.app.page.run_task(self.app.record_manager.check_if_live, recording)
+            await self.app.record_manager.start_monitor_recording(recording)
             await self.app.snack_bar.show_snack_bar(self._["start_monitor_tip"], ft.Colors.GREEN)
 
         # 立即更新 UI，确保小眼睛图标状态同步
@@ -399,6 +394,8 @@ class RecordingCardManager:
             }
 
             try:
+                if hasattr(recordings_page, "refresh_recording_empty_state"):
+                    recordings_page.refresh_recording_empty_state()
                 recordings_page.recording_card_area.update()
             except (ft.core.page.PageDisconnectedException, AssertionError) as e:
                 logger.debug(f"Update recording card area failed: {e}")
@@ -551,6 +548,65 @@ class RecordingCardManager:
                 await self.app.snack_bar.show_snack_bar(self._["no_video_file"])
         else:
             await self.app.snack_bar.show_snack_bar(self._["no_recording_folder"])
+
+    @staticmethod
+    def _is_original_recording_path(path: str) -> bool:
+        normalized = path.replace("\\", "/").lower()
+        return "/original/" in normalized
+
+    def _find_sidecar_audio(self, video_path: str) -> str | None:
+        base_dir = os.path.dirname(video_path)
+        stem = os.path.splitext(os.path.basename(video_path))[0]
+        for ext in (".wav", ".mp3", ".m4a", ".aac", ".flac"):
+            audio_path = os.path.join(base_dir, f"{stem}{ext}")
+            if os.path.exists(audio_path):
+                return audio_path
+        return None
+
+    def _resolve_latest_transcription_media(self, recording: Recording) -> tuple[str | None, str | None]:
+        if not recording.recording_dir or not os.path.exists(recording.recording_dir):
+            return None, None
+
+        video_files = []
+        for root, _, files in os.walk(recording.recording_dir):
+            for file in files:
+                file_path = os.path.join(root, file)
+                if utils.is_valid_video_file(file):
+                    video_files.append(file_path)
+
+        if not video_files:
+            return None, None
+
+        ext_priority = {".mp4": 0, ".mkv": 1, ".ts": 2, ".flv": 3}
+        video_files.sort(
+            key=lambda path: (
+                self._is_original_recording_path(path),
+                ext_priority.get(os.path.splitext(path)[1].lower(), 9),
+                -os.path.getmtime(path),
+            )
+        )
+
+        latest_video = video_files[0]
+        return latest_video, self._find_sidecar_audio(latest_video)
+
+    async def transcribe_media_button_on_click(self, _, recording: Recording):
+        video_path, audio_path = self._resolve_latest_transcription_media(recording)
+        if not video_path:
+            await self.app.snack_bar.show_snack_bar(
+                self._.get("no_transcribable_media", "该录制任务暂无可转写的视频文件")
+            )
+            return
+
+        start_transcription = getattr(self.app.transcripts, "start_transcription_for_media", None)
+        if not start_transcription:
+            await self.app.snack_bar.show_snack_bar("当前版本暂不支持从录制页直接发起转写")
+            return
+
+        await start_transcription(
+            video_path=video_path,
+            audio_path=audio_path,
+            source_name=recording.streamer_name,
+        )
 
     async def recording_button_on_click(self, _, recording: Recording):
         await self.on_toggle_recording(recording)

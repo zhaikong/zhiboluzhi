@@ -36,7 +36,7 @@ class TranscriptsPage(PageBase):
         super().__init__(app)
         self.page_name = "transcripts"
         self.transcript_manager = TranscriptManager(app.config_manager.config_path)
-        self.whisper_service = WhisperService(app.config_manager)
+        self.transcription_service = WhisperService(app.config_manager)
         self.search_query = ""
         self.current_filter = "all"
         self.load_language()
@@ -47,6 +47,7 @@ class TranscriptsPage(PageBase):
         self.transcript_list = None
         self.transcription_dialog = None
         self.stats_text = None
+        self.pending_transcription_request = None
 
         # Track filter chips by value
         self.filter_chip_map = {}
@@ -56,6 +57,11 @@ class TranscriptsPage(PageBase):
         language = self.app.language_manager.language
         self._.update(language.get("transcripts_page", {}))
         self._.update(language.get("base", {}))
+
+    def _async_handler(self, callback, *args):
+        def handler(_):
+            self.page.run_task(callback, *args)
+        return handler
 
     async def load(self):
         """Load page content with modern layout."""
@@ -68,11 +74,14 @@ class TranscriptsPage(PageBase):
             ft.Container(height=Spacing.MD),
             self.create_filter_chips(),
             ft.Container(height=Spacing.MD),
+            self.create_view_hint(),
+            ft.Container(height=Spacing.MD),
             self.create_transcripts_list()
         ]
         self.content_area.update()
 
         await self.load_transcripts()
+        await self._consume_pending_transcription_request()
 
     def create_header(self):
         """
@@ -268,6 +277,22 @@ class TranscriptsPage(PageBase):
 
         return self.filter_chips
 
+    def create_view_hint(self):
+        return ft.Container(
+            content=ft.Row([
+                ft.Icon(ft.Icons.TIPS_AND_UPDATES_OUTLINED, size=16, color=Win11Colors.PRIMARY),
+                ft.Container(width=Spacing.XS),
+                ft.Text(
+                    "默认按最新录制排序；详情页支持按关键词定位到对应时间戳片段。",
+                    size=12,
+                    color=Win11Colors.TEXT_SECONDARY,
+                ),
+            ], spacing=0),
+            padding=ft.padding.symmetric(horizontal=Spacing.MD, vertical=Spacing.SM),
+            bgcolor=Win11Colors.INFO_CONTAINER,
+            border_radius=BorderRadius.MEDIUM,
+        )
+
     def _create_filter_chip(self, value: str, label: str, icon):
         """Create a single filter chip."""
         chip = ft.Container(
@@ -320,6 +345,11 @@ class TranscriptsPage(PageBase):
         if self.search_query:
             transcripts = self.transcript_manager.search(self.search_query)
         transcripts = self._apply_time_filter(transcripts)
+        transcripts = sorted(
+            transcripts,
+            key=self._get_transcript_sort_key,
+            reverse=True,
+        )
 
         # Update stats
         if self.stats_text:
@@ -336,6 +366,58 @@ class TranscriptsPage(PageBase):
                 list_content.controls.append(self.create_transcript_card(transcript))
 
         self.transcript_list.update()
+
+    def _get_transcript_sort_key(self, transcript: Transcript) -> float:
+        candidates = [self._safe_mtime(transcript.video_file_path), self._safe_mtime(transcript.audio_file_path)]
+        created_at = transcript.created_at or ""
+        try:
+            candidates.append(datetime.fromisoformat(created_at).timestamp())
+        except Exception:
+            pass
+        return max(candidates) if candidates else 0.0
+
+    @staticmethod
+    def _safe_mtime(path: str) -> float:
+        if path and os.path.exists(path):
+            try:
+                return os.path.getmtime(path)
+            except OSError:
+                return 0.0
+        return 0.0
+
+    async def start_transcription_for_media(
+        self,
+        video_path: str,
+        audio_path: Optional[str] = None,
+        source_name: str = "",
+    ):
+        """Open the transcription dialog with prefilled media from another page."""
+        if not video_path or not os.path.exists(video_path):
+            await self.app.snack_bar.show_snack_bar(
+                self._get("no_matching_video", "未找到匹配的视频文件")
+            )
+            return
+
+        request = {
+            "video_path": video_path,
+            "audio_path": audio_path if audio_path and os.path.exists(audio_path) else None,
+            "source_name": source_name,
+        }
+
+        if self.app.current_page == self:
+            await self.show_transcription_dialog(**request)
+            return
+
+        self.pending_transcription_request = request
+        self.page.go("/transcripts")
+
+    async def _consume_pending_transcription_request(self):
+        request = self.pending_transcription_request
+        if not request:
+            return
+
+        self.pending_transcription_request = None
+        await self.show_transcription_dialog(**request)
 
     def _create_empty_state(self):
         """
@@ -408,8 +490,9 @@ class TranscriptsPage(PageBase):
         """
         # Extract data
         filename = os.path.basename(transcript.video_file_path)
-        preview = transcript.transcription_text[:80]
-        if len(transcript.transcription_text) > 80:
+        preview_source = WhisperService.render_transcript_text(transcript)
+        preview = preview_source[:80]
+        if len(preview_source) > 80:
             preview += "..."
 
         file_size_gb = transcript.file_size / (1024 * 1024 * 1024)
@@ -458,23 +541,22 @@ class TranscriptsPage(PageBase):
                         ], spacing=0, expand=True),
                         # Action buttons
                         ft.Row([
-                            ft.IconButton(
+                            ft.TextButton(
+                                text=self._get("view_full", "查看全文"),
                                 icon=ft.Icons.VISIBILITY,
-                                icon_size=18,
-                                tooltip=self._get("view_full", "查看全文"),
-                                on_click=lambda _, t=transcript: self.view_transcript(t)
+                                on_click=self._async_handler(self.view_transcript, transcript)
                             ),
                             ft.IconButton(
                                 icon=ft.Icons.CONTENT_COPY,
                                 icon_size=18,
                                 tooltip=self._get("copy", "复制"),
-                                on_click=lambda _, t=transcript: self.copy_transcript(t)
+                                on_click=self._async_handler(self.copy_transcript, transcript)
                             ),
                             ft.IconButton(
                                 icon=ft.Icons.DELETE_OUTLINE,
                                 icon_size=18,
                                 tooltip=self._get("delete", "删除"),
-                                on_click=lambda _, t=transcript: self.delete_transcript(t)
+                                on_click=self._async_handler(self.delete_transcript, transcript)
                             ),
                         ], spacing=0)
                     ], spacing=0),
@@ -563,7 +645,7 @@ class TranscriptsPage(PageBase):
             bgcolor=Win11Colors.CARD_BG,
             border=ft.border.all(1, Win11Colors.BORDER),
             border_radius=BorderRadius.LARGE,
-            on_click=lambda _, t=transcript: self.view_transcript(t)
+            on_click=self._async_handler(self.view_transcript, transcript)
         )
 
     def _apply_time_filter(self, transcripts):
@@ -690,7 +772,12 @@ class TranscriptsPage(PageBase):
         dialog.open = True
         self.app.dialog_area.update()
 
-    async def show_transcription_dialog(self, audio_path: Optional[str], video_path: str):
+    async def show_transcription_dialog(
+        self,
+        audio_path: Optional[str],
+        video_path: str,
+        source_name: str = "",
+    ):
         """
         Show modern transcription dialog with progress.
 
@@ -701,17 +788,17 @@ class TranscriptsPage(PageBase):
 
         # Model selection with descriptions
         model_options = [
-            ft.dropdown.Option("tiny", "Tiny (39MB) - 最快速度"),
-            ft.dropdown.Option("base", "Base (74MB) - 快速处理"),
-            ft.dropdown.Option("small", "Small (244MB) - 平衡选择"),
-            ft.dropdown.Option("medium", "Medium (1.5GB) - 中文最佳 ⭐"),
-            ft.dropdown.Option("large", "Large (3.0GB) - 最高精度"),
+            ft.dropdown.Option("funasr_nano_2512", "Fun-ASR-Nano-2512 (中文/宁夏口音推荐)"),
         ]
 
         model_dropdown = ft.Dropdown(
             options=model_options,
-            value="medium",
-            width=300,
+            value=WhisperService.normalize_model_name(
+                self.app.settings.user_config.get("transcription_model")
+                or self.app.settings.user_config.get("whisper_model")
+                or WhisperService.DEFAULT_MODEL
+            ),
+            width=360,
             border_radius=BorderRadius.MEDIUM,
             filled=True,
         )
@@ -744,7 +831,7 @@ class TranscriptsPage(PageBase):
             progress_container.visible = True
             progress_container.content.controls[0].visible = True
             progress_container.content.controls[2].visible = True
-            progress_container.content.controls[2].value = self._get("preparing", "正在初始化 Whisper...")
+            progress_container.content.controls[2].value = self._get("preparing", "正在初始化 Fun-ASR...")
             progress_container.content.controls[2].color = Win11Colors.TEXT_PRIMARY
             dialog.update()
 
@@ -760,7 +847,7 @@ class TranscriptsPage(PageBase):
                     progress_container.content.controls[2].color = Win11Colors.ERROR
 
             # Run transcription
-            result = await self.whisper_service.transcribe(
+            result = await self.transcription_service.transcribe(
                 audio_path=audio_path,
                 video_path=video_path,
                 model=model,
@@ -776,7 +863,7 @@ class TranscriptsPage(PageBase):
                     ft.Icon(ft.Icons.CHECK_CIRCLE, color=Win11Colors.SUCCESS, size=18),
                     ft.Container(width=Spacing.SM),
                     ft.Text(
-                        f"{self._get('success', '转写完成')}: {len(result.transcription_text)} 字符",
+                        f"{self._get('success', '转写完成')}: {len(result.transcription_text)} 字符，可在列表点“查看全文”查看内容",
                         color=Win11Colors.SUCCESS,
                         size=13,
                         weight=ft.FontWeight.W_500
@@ -811,7 +898,7 @@ class TranscriptsPage(PageBase):
                         ft.Icon(ft.Icons.INFO, color=Win11Colors.PRIMARY, size=16),
                         ft.Container(width=Spacing.XS),
                         ft.Text(
-                            "将从视频自动提取音频",
+                            "将从视频自动提取音频，并使用 Fun-ASR-Nano-2512 本地转写",
                             size=12,
                             color=Win11Colors.TEXT_SECONDARY
                         ),
@@ -823,6 +910,16 @@ class TranscriptsPage(PageBase):
             )
 
         video_name = os.path.basename(video_path)
+        if source_name:
+            file_info.append(
+                ft.Text(
+                    f"来源: {source_name}",
+                    size=11,
+                    color=Win11Colors.TEXT_TERTIARY,
+                    max_lines=1,
+                    overflow=ft.TextOverflow.ELLIPSIS
+                )
+            )
         file_info.append(
             ft.Text(
                 f"视频: {video_name}",
@@ -832,6 +929,16 @@ class TranscriptsPage(PageBase):
                 overflow=ft.TextOverflow.ELLIPSIS
             )
         )
+        if audio_path and os.path.exists(audio_path):
+            file_info.append(
+                ft.Text(
+                    f"音频: {os.path.basename(audio_path)}",
+                    size=11,
+                    color=Win11Colors.TEXT_TERTIARY,
+                    max_lines=1,
+                    overflow=ft.TextOverflow.ELLIPSIS
+                )
+            )
 
         dialog = ft.AlertDialog(
             title=ft.Row([
@@ -851,7 +958,7 @@ class TranscriptsPage(PageBase):
                     ft.Container(height=Spacing.MD),
                     ft.Column([
                         ft.Text(
-                            self._get("select_model", "选择 Whisper 模型"),
+                            self._get("select_model", "选择本地转写模型"),
                             size=13,
                             weight=ft.FontWeight.W_500,
                             color=Win11Colors.TEXT_SECONDARY
@@ -868,7 +975,7 @@ class TranscriptsPage(PageBase):
             actions=[
                 ft.TextButton(
                     self._get("cancel", "取消"),
-                    on_click=lambda _: self.close_dialog()
+                    on_click=self._async_handler(self.close_dialog)
                 ),
                 ft.ElevatedButton(
                     self._get("start", "开始转写"),
@@ -895,6 +1002,10 @@ class TranscriptsPage(PageBase):
             self.transcription_dialog.open = False
             self.transcription_dialog.update()
 
+    async def _close_open_dialog(self, dialog):
+        dialog.open = False
+        dialog.update()
+
     async def refresh_on_click(self, e):
         """Refresh the transcripts list."""
         await self.load_transcripts()
@@ -909,42 +1020,187 @@ class TranscriptsPage(PageBase):
         self.current_filter = e.control.value
         await self.load_transcripts()
 
-    async def view_transcript(self, transcript: Transcript):
-        """Show full transcript in modern dialog."""
+    def _create_segment_row(self, segment, is_match: bool = False, is_active: bool = False):
+        time_str = (
+            f"{WhisperService.format_duration(segment.start)}"
+            f" - {WhisperService.format_duration(segment.end)}"
+        )
+        bg_color = Win11Colors.PRIMARY_CONTAINER if is_active else (
+            Win11Colors.WARNING_CONTAINER if is_match else Win11Colors.CARD_BG
+        )
+        border_color = Win11Colors.PRIMARY if is_active else Win11Colors.BORDER
 
-        content_lines = []
-        for segment in transcript.segments:
-            time_str = WhisperService.format_duration(segment.start)
-            content_lines.append(
+        badges = []
+        if is_active:
+            badges.append(
                 ft.Container(
-                    content=ft.Row([
-                        ft.Container(
-                            content=ft.Text(time_str, size=11, color=Win11Colors.PRIMARY),
-                            padding=ft.padding.symmetric(horizontal=8, vertical=4),
-                            bgcolor=Win11Colors.PRIMARY_CONTAINER,
-                            border_radius=BorderRadius.SMALL,
-                        ),
-                        ft.Container(width=Spacing.SM),
-                        ft.Text(segment.text, size=13, color=Win11Colors.TEXT_PRIMARY),
-                    ], spacing=0, vertical_alignment=ft.CrossAxisAlignment.START),
-                    margin=ft.margin.only(bottom=Spacing.SM),
+                    content=ft.Text("当前定位", size=10, color=Win11Colors.PRIMARY, weight=ft.FontWeight.W_500),
+                    padding=ft.padding.symmetric(horizontal=8, vertical=4),
+                    bgcolor=Win11Colors.CARD_BG,
+                    border_radius=BorderRadius.SMALL,
+                )
+            )
+        elif is_match:
+            badges.append(
+                ft.Container(
+                    content=ft.Text("命中", size=10, color=Win11Colors.WARNING, weight=ft.FontWeight.W_500),
+                    padding=ft.padding.symmetric(horizontal=8, vertical=4),
+                    bgcolor=Win11Colors.CARD_BG,
+                    border_radius=BorderRadius.SMALL,
                 )
             )
 
-        if not content_lines:
-            paragraphs = transcript.transcription_text.split('\n\n')
-            for para in paragraphs:
-                if para.strip():
-                    content_lines.append(
-                        ft.Text(para.strip(), size=13, color=Win11Colors.TEXT_PRIMARY)
-                    )
+        text_column_controls = [
+            ft.Text(segment.text.strip(), size=13, color=Win11Colors.TEXT_PRIMARY, selectable=True),
+        ]
+        if badges:
+            text_column_controls.append(
+                ft.Row(badges, spacing=Spacing.XS, wrap=True)
+            )
 
-        scroll_content = ft.Column(
-            content_lines,
+        return ft.Container(
+            content=ft.Row([
+                ft.Container(
+                    content=ft.Text(time_str, size=11, color=Win11Colors.PRIMARY),
+                    padding=ft.padding.symmetric(horizontal=8, vertical=4),
+                    bgcolor=Win11Colors.CARD_BG,
+                    border_radius=BorderRadius.SMALL,
+                ),
+                ft.Container(width=Spacing.SM),
+                ft.Column(
+                    text_column_controls,
+                    spacing=Spacing.XS,
+                    expand=True,
+                ),
+            ], spacing=0, vertical_alignment=ft.CrossAxisAlignment.START),
+            margin=ft.margin.only(bottom=Spacing.SM),
+            padding=Spacing.SM,
+            bgcolor=bg_color,
+            border=ft.border.all(1, border_color),
+            border_radius=BorderRadius.MEDIUM,
+        )
+
+    def _create_plaintext_row(self, text: str):
+        return ft.Container(
+            content=ft.Text(text.strip(), size=13, color=Win11Colors.TEXT_PRIMARY, selectable=True),
+            margin=ft.margin.only(bottom=Spacing.SM),
+            padding=Spacing.SM,
+            bgcolor=Win11Colors.CARD_BG,
+            border=ft.border.all(1, Win11Colors.BORDER),
+            border_radius=BorderRadius.MEDIUM,
+        )
+
+    def _build_detail_rows(self, transcript: Transcript, query: str, active_match_index: int):
+        normalized_query = (query or "").strip().lower()
+
+        if transcript.segments:
+            if not normalized_query:
+                rows = [self._create_segment_row(segment) for segment in transcript.segments]
+                return rows, [], None
+
+            matched_segments = [
+                segment for segment in transcript.segments
+                if normalized_query in segment.text.lower()
+            ]
+            if not matched_segments:
+                return [], [], None
+
+            bounded_index = min(max(active_match_index, 0), len(matched_segments) - 1)
+            rows = [
+                self._create_segment_row(
+                    segment,
+                    is_match=True,
+                    is_active=(index == bounded_index),
+                )
+                for index, segment in enumerate(matched_segments)
+            ]
+            return rows, matched_segments, matched_segments[bounded_index]
+
+        if normalized_query and normalized_query not in transcript.transcription_text.lower():
+            return [], [], None
+
+        paragraphs = [
+            para.strip() for para in transcript.transcription_text.split('\n\n')
+            if para.strip()
+        ]
+        rows = [self._create_plaintext_row(para) for para in paragraphs]
+        return rows, [], None
+
+    async def view_transcript(self, transcript: Transcript):
+        """Show full transcript in modern dialog with timestamp search."""
+
+        search_field = ft.TextField(
+            hint_text="输入关键词，快速定位到对应时间戳片段",
+            prefix_icon=ft.Icons.SEARCH,
+            border_radius=BorderRadius.MEDIUM,
+            filled=True,
+            bgcolor=Win11Colors.CARD_BG,
+            content_padding=ft.padding.symmetric(horizontal=Spacing.MD, vertical=Spacing.SM),
+        )
+        summary_text = ft.Text(
+            "默认显示完整时间戳全文",
+            size=12,
+            color=Win11Colors.TEXT_SECONDARY,
+        )
+        results_column = ft.Column(
+            [],
             scroll=ft.ScrollMode.AUTO,
             height=450,
-            spacing=Spacing.XS
+            spacing=Spacing.XS,
         )
+        prev_button = ft.IconButton(icon=ft.Icons.KEYBOARD_ARROW_UP, tooltip="上一条命中", disabled=True)
+        next_button = ft.IconButton(icon=ft.Icons.KEYBOARD_ARROW_DOWN, tooltip="下一条命中", disabled=True)
+        state = {"active_match_index": 0, "matches": []}
+
+        async def refresh_detail_rows():
+            query = (search_field.value or "").strip()
+            rows, matches, current_segment = self._build_detail_rows(
+                transcript,
+                query,
+                state["active_match_index"],
+            )
+            state["matches"] = matches
+
+            if query:
+                if matches:
+                    state["active_match_index"] = min(state["active_match_index"], len(matches) - 1)
+                    current_segment = matches[state["active_match_index"]]
+                    summary_text.value = (
+                        f"关键词“{query}”命中 {len(matches)} 条，当前定位 "
+                        f"{WhisperService.format_duration(current_segment.start)} - "
+                        f"{WhisperService.format_duration(current_segment.end)}"
+                    )
+                else:
+                    state["active_match_index"] = 0
+                    summary_text.value = f"未找到关键词“{query}”"
+            else:
+                state["active_match_index"] = 0
+                summary_text.value = "默认显示完整时间戳全文"
+
+            prev_button.disabled = not matches
+            next_button.disabled = not matches
+            results_column.controls = rows or [
+                ft.Container(
+                    content=ft.Text("没有可显示的转写内容", size=13, color=Win11Colors.TEXT_SECONDARY),
+                    padding=Spacing.SM,
+                    bgcolor=Win11Colors.SURFACE_VARIANT,
+                    border_radius=BorderRadius.MEDIUM,
+                )
+            ]
+            dialog.update()
+
+        async def jump_to_match(step: int):
+            if not state["matches"]:
+                return
+            state["active_match_index"] = (
+                state["active_match_index"] + step
+            ) % len(state["matches"])
+            await refresh_detail_rows()
+
+        search_field.on_submit = self._async_handler(refresh_detail_rows)
+        search_field.on_change = self._async_handler(refresh_detail_rows)
+        prev_button.on_click = self._async_handler(jump_to_match, -1)
+        next_button.on_click = self._async_handler(jump_to_match, 1)
 
         dialog = ft.AlertDialog(
             title=ft.Row([
@@ -960,12 +1216,31 @@ class TranscriptsPage(PageBase):
                     icon=ft.Icons.CONTENT_COPY,
                     icon_size=20,
                     tooltip=self._get("copy_all", "复制全部"),
-                    on_click=lambda _: self._copy_to_clipboard(transcript.transcription_text)
+                    on_click=lambda _: self._copy_to_clipboard(
+                        WhisperService.render_transcript_text(transcript)
+                    )
                 ),
             ]),
             title_padding=Spacing.MD,
             content=ft.Container(
-                content=scroll_content,
+                content=ft.Column([
+                    ft.Container(
+                        content=ft.Column([
+                            search_field,
+                            ft.Container(height=Spacing.SM),
+                            ft.Row([
+                                summary_text,
+                                prev_button,
+                                next_button,
+                            ], spacing=Spacing.XS, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                        ], spacing=0),
+                        padding=Spacing.SM,
+                        bgcolor=Win11Colors.INFO_CONTAINER,
+                        border_radius=BorderRadius.MEDIUM,
+                    ),
+                    ft.Container(height=Spacing.MD),
+                    results_column,
+                ], spacing=0),
                 width=650,
                 padding=Spacing.MD,
                 bgcolor=Win11Colors.SURFACE_VARIANT,
@@ -974,7 +1249,7 @@ class TranscriptsPage(PageBase):
             actions=[
                 ft.TextButton(
                     self._get("close", "关闭"),
-                    on_click=lambda _: dialog.close()
+                    on_click=self._async_handler(self._close_open_dialog, dialog)
                 )
             ],
             actions_padding=Spacing.MD,
@@ -983,10 +1258,11 @@ class TranscriptsPage(PageBase):
         self.app.dialog_area.content = dialog
         dialog.open = True
         self.app.dialog_area.update()
+        await refresh_detail_rows()
 
     async def copy_transcript(self, transcript: Transcript):
         """Copy transcript to clipboard."""
-        self.page.set_clipboard(transcript.transcription_text)
+        self.page.set_clipboard(WhisperService.render_transcript_text(transcript))
         await self.app.snack_bar.show_snack_bar(
             self._get("copied", "已复制到剪贴板")
         )
@@ -1038,7 +1314,7 @@ class TranscriptsPage(PageBase):
             actions=[
                 ft.TextButton(
                     self._get("cancel", "取消"),
-                    on_click=lambda _: dialog.close()
+                    on_click=self._async_handler(self._close_open_dialog, dialog)
                 ),
                 ft.ElevatedButton(
                     self._get("confirm", "确定删除"),

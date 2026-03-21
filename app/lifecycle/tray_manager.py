@@ -15,13 +15,17 @@ class TrayManager:
         self.tray_thread = None
         self.is_running = False
         self.execute_dir = getattr(app, "run_path", os.getcwd())
-        self.assets_dir = "assets"
+        self.assets_dir = getattr(app, "assets_dir", "assets")
 
     def create_image(self):
         try:
             from PIL import Image
-            
-            self.icon_path = os.path.join(self.execute_dir, self.assets_dir, "icons", "tray_icon.ico")
+
+            base_assets_dir = self.assets_dir
+            if os.path.isabs(base_assets_dir):
+                self.icon_path = os.path.join(base_assets_dir, "icons", "tray_icon.ico")
+            else:
+                self.icon_path = os.path.join(self.execute_dir, base_assets_dir, "icons", "tray_icon.ico")
             if os.path.exists(self.icon_path):
                 return Image.open(self.icon_path)
         except Exception as e:

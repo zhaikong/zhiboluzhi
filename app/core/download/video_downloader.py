@@ -12,6 +12,7 @@ from ...models.download.download_task_model import DownloadTask, DownloadStatus
 from .ytdlp_wrapper import YtdlpWrapper
 from .short_video_api import DouyinVideoAPI, KuaishouVideoAPI
 from ...utils.logger import logger
+from ...scripts.ffmpeg_install import get_ffmpeg_exe
 
 
 class VideoDownloader:
@@ -40,10 +41,18 @@ class VideoDownloader:
         self.failed_downloads: List[DownloadTask] = []
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._cancel_flags: Dict[str, bool] = {}
-
-        # 初始化原生 API 客户端
         self.douyin_api = DouyinVideoAPI()
         self.kuaishou_api = KuaishouVideoAPI()
+        self.supported_patterns = {
+            "douyin": ("douyin.com", "iesdouyin.com", "v.douyin.com"),
+            "kuaishou": ("kuaishou.com", "kuaishouapp.com", "v.kuaishou.com", "chenzhongtech.com"),
+            "tiktok": ("tiktok.com", "vm.tiktok.com", "vt.tiktok.com"),
+        }
+
+    async def _prepare_fallback_url(self, url: str, platform: Optional[str]) -> str:
+        if platform == "douyin" and "v.douyin.com" in (url or ""):
+            return await self.douyin_api._resolve_short_url(url)
+        return url
 
     async def add_download(
         self,
@@ -74,6 +83,10 @@ class VideoDownloader:
         os.makedirs(output_dir, exist_ok=True)
 
         # 创建任务
+        platform = platform or self.detect_platform(url)
+        if platform is None:
+            raise ValueError("当前仅支持抖音、快手、TikTok 的单个短视频链接")
+
         task = DownloadTask(
             url=url,
             output_dir=output_dir,
@@ -91,6 +104,13 @@ class VideoDownloader:
         logger.info(f"Download task added: {task.task_id} - {task.title}")
         return task
 
+    def detect_platform(self, url: str) -> Optional[str]:
+        url_lower = (url or "").lower()
+        for platform_name, patterns in self.supported_patterns.items():
+            if any(pattern in url_lower for pattern in patterns):
+                return platform_name
+        return None
+
     def _should_use_native_api(self, url: str) -> bool:
         """
         判断是否应该使用原生 API
@@ -101,9 +121,8 @@ class VideoDownloader:
         Returns:
             是否使用原生 API
         """
-        url_lower = url.lower()
-        # 抖音和快手使用原生 API
-        return 'douyin.com' in url_lower or 'kuaishou.com' in url_lower
+        platform = self.detect_platform(url)
+        return platform in {"douyin", "kuaishou"}
 
     async def _get_video_info_native(self, url: str) -> Optional[Dict]:
         """
@@ -116,9 +135,10 @@ class VideoDownloader:
             视频信息字典，如果失败返回 None
         """
         try:
-            if 'douyin.com' in url.lower():
+            platform = self.detect_platform(url)
+            if platform == 'douyin':
                 return await self.douyin_api.get_video_info(url)
-            elif 'kuaishou.com' in url.lower():
+            elif platform == 'kuaishou':
                 return await self.kuaishou_api.get_video_info(url)
             else:
                 return None
@@ -143,31 +163,118 @@ class VideoDownloader:
         Returns:
             下载的文件路径
         """
-        # 下载视频文件
-        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
-            async with client.stream("GET", video_url) as response:
-                response.raise_for_status()
+        if ".m3u8" in video_url:
+            return await self._download_hls_with_ffmpeg(video_url, output_path, progress_callback)
 
-                # 获取文件大小
-                total_size = int(response.headers.get('content-length', 0))
+        try:
+            async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
+                async with client.stream("GET", video_url) as response:
+                    response.raise_for_status()
 
-                # 下载文件
-                downloaded = 0
-                with open(output_path, 'wb') as f:
-                    async for chunk in response.aiter_bytes(chunk_size=8192):
-                        f.write(chunk)
-                        downloaded += len(chunk)
+                    total_size = int(response.headers.get('content-length', 0))
+                    downloaded = 0
+                    with open(output_path, 'wb') as f:
+                        async for chunk in response.aiter_bytes(chunk_size=8192):
+                            f.write(chunk)
+                            downloaded += len(chunk)
 
-                        # 报告进度
-                        if total_size > 0 and progress_callback:
-                            progress = {
-                                'downloaded_bytes': downloaded,
-                                'total_bytes': total_size,
-                                'progress': (downloaded / total_size) * 100,
-                            }
-                            progress_callback('progress', progress)
+                            if total_size > 0 and progress_callback:
+                                progress = {
+                                    'downloaded_bytes': downloaded,
+                                    'total_bytes': total_size,
+                                    'progress': (downloaded / total_size) * 100,
+                                }
+                                progress_callback('progress', progress)
+        except Exception as primary_error:
+            logger.warning(f"httpx direct download failed, falling back to curl: {primary_error}")
+            return await self._download_with_curl(video_url, output_path, progress_callback)
 
         return output_path
+
+    async def _download_with_curl(
+        self,
+        video_url: str,
+        output_path: str,
+        progress_callback: Optional[Callable] = None
+    ) -> str:
+        process = await asyncio.create_subprocess_exec(
+            "curl",
+            "-L",
+            "--fail",
+            "-A",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "-o",
+            output_path,
+            video_url,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await process.communicate()
+        if process.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) <= 0:
+            error_msg = stderr.decode("utf-8", errors="ignore") if stderr else "curl download failed"
+            raise ValueError(f"curl 下载失败: {error_msg.strip()}")
+
+        if progress_callback:
+            file_size = os.path.getsize(output_path)
+            progress_callback(
+                "progress",
+                {"downloaded_bytes": file_size, "total_bytes": file_size, "progress": 100},
+            )
+        return output_path
+
+    async def _download_hls_with_ffmpeg(
+        self,
+        video_url: str,
+        output_path: str,
+        progress_callback: Optional[Callable] = None
+    ) -> str:
+        ffmpeg_exe = get_ffmpeg_exe()
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-i",
+            video_url,
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+            "-movflags",
+            "+faststart",
+            output_path,
+        ]
+
+        process = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await process.communicate()
+        if process.returncode != 0:
+            error_msg = stderr.decode("utf-8", errors="ignore") if stderr else "Unknown ffmpeg error"
+            raise ValueError(f"HLS 下载失败: {error_msg}")
+
+        if progress_callback:
+            progress_callback("progress", {"downloaded_bytes": 1, "total_bytes": 1, "progress": 100})
+
+        return output_path
+
+    async def _download_with_ytdlp(
+        self,
+        task: DownloadTask,
+        progress_wrapper: Callable[[str, dict], None],
+    ) -> None:
+        """使用 yt-dlp 执行下载，作为通用或失败回退路径。"""
+        target_url = await self._prepare_fallback_url(task.url, self.detect_platform(task.url))
+        wrapper = YtdlpWrapper(
+            output_dir=task.output_dir,
+            quality=task.quality,
+            progress_hook=progress_wrapper,
+        )
+
+        result = await wrapper.download(target_url)
+        task.complete(result.get('filepath', ''))
+        self.completed_downloads.append(task)
+        logger.success(f"Download completed (yt-dlp): {task.title}")
 
     async def _process_download(
         self,
@@ -247,9 +354,12 @@ class VideoDownloader:
 
                 # 执行下载
                 if use_native_api:
-                    # 使用原生 API 下载
-                    info = await self._get_video_info_native(task.url)
-                    if info and info.get('video_url'):
+                    try:
+                        # 使用原生 API 下载
+                        info = await self._get_video_info_native(task.url)
+                        if not info or not info.get('video_url'):
+                            raise ValueError("无法获取视频下载链接")
+
                         # 生成文件名
                         filename = self._generate_filename(info)
                         output_path = os.path.join(task.output_dir, filename)
@@ -265,23 +375,13 @@ class VideoDownloader:
                         task.complete(output_path)
                         self.completed_downloads.append(task)
                         logger.success(f"Download completed (native API): {task.title}")
-                    else:
-                        raise ValueError("无法获取视频下载链接")
+                    except Exception as native_error:
+                        logger.warning(
+                            f"Native API download failed for {task.platform}, falling back to yt-dlp: {native_error}"
+                        )
+                        await self._download_with_ytdlp(task, progress_wrapper)
                 else:
-                    # 使用 yt-dlp 下载
-                    wrapper = YtdlpWrapper(
-                        output_dir=task.output_dir,
-                        quality=task.quality,
-                        progress_hook=progress_wrapper,
-                    )
-
-                    # 执行下载
-                    result = await wrapper.download(task.url)
-
-                    # 完成
-                    task.complete(result.get('filepath', ''))
-                    self.completed_downloads.append(task)
-                    logger.success(f"Download completed (yt-dlp): {task.title}")
+                    await self._download_with_ytdlp(task, progress_wrapper)
 
             except Exception as e:
                 error_msg = str(e)
@@ -319,7 +419,7 @@ class VideoDownloader:
         if not title:
             title = f"video_{video_info.get('aweme_id', video_info.get('video_id', 'unknown'))}"
 
-        return title
+        return f"{title}.mp4"
 
     async def cancel_download(self, task_id: str) -> bool:
         """

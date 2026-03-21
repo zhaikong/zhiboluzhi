@@ -59,15 +59,24 @@ class ProxyConfig(BaseModel):
 
 class TranscriptionConfig(BaseModel):
     """语音转写相关配置验证"""
-    whisper_model: str = Field(default="medium")
+    whisper_model: str = Field(default="funasr_nano_2512")
+    transcription_model: str = Field(default="funasr_nano_2512")
     auto_transcribe_after_record: bool = False
 
     @field_validator('whisper_model')
     @classmethod
     def validate_model(cls, v: str) -> str:
-        allowed_models = ["tiny", "base", "small", "medium", "large"]
+        allowed_models = ["tiny", "base", "small", "medium", "large", "funasr_nano_2512"]
         if v.lower() not in allowed_models:
             raise ValueError(f'whisper_model must be one of {allowed_models}')
+        return v.lower()
+
+    @field_validator('transcription_model')
+    @classmethod
+    def validate_transcription_model(cls, v: str) -> str:
+        allowed_models = ["funasr_nano_2512", "tiny", "base", "small", "medium", "large"]
+        if v.lower() not in allowed_models:
+            raise ValueError(f'transcription_model must be one of {allowed_models}')
         return v.lower()
 
 

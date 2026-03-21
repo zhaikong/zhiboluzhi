@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import sys
 import time
 from enum import Enum
 from math import ceil
@@ -22,10 +23,22 @@ CLOCK_SKEW_SECONDS = 24 * 60 * 60
 LICENSE_FILENAME = "license.json"
 STATE_FILENAME = "license_state.json"
 
-EMBEDDED_PUBLIC_KEY_PEM = """-----BEGIN PUBLIC KEY-----
+# Public keys trusted by the client to validate licenses.
+# Keep this list small and rotate deliberately, otherwise it becomes an attack surface.
+#
+# Historical note: the project has used more than one signing key during development.
+# We accept both here to avoid breaking existing customers while we converge on one.
+EMBEDDED_PUBLIC_KEYS_PEM: tuple[str, ...] = (
+    """-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEALFBl4EO/2XZM5w+9R5u9FJWOPC7ABH3wzivwCjNMLSg=
------END PUBLIC KEY-----"""
-PUBLIC_KEY_PEM = os.getenv("VOXCAP_LICENSE_PUBLIC_KEY", "").strip() or EMBEDDED_PUBLIC_KEY_PEM.strip()
+-----END PUBLIC KEY-----""".strip(),
+    """-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEARBMDC/vnpUjM0Bh8MqTnHV70E2GjFbPCX0zqeiWuV/Y=
+-----END PUBLIC KEY-----""".strip(),
+)
+
+# Dev override: allow testing with a custom key in non-frozen runs.
+_DEV_PUBLIC_KEY_PEM = os.getenv("VOXCAP_LICENSE_PUBLIC_KEY", "").strip()
 
 
 class LicenseStatus(str, Enum):
@@ -108,13 +121,36 @@ class LicenseManager:
         return json.loads(decoded.decode("utf-8"))
 
     def _load_public_key(self):
-        if not PUBLIC_KEY_PEM:
-            raise ValueError("public_key_missing")
+        # Backward compatible: keep the old API, return the first key.
+        keys = self._load_public_keys()
+        return keys[0]
 
+    def _load_public_keys(self):
         if _load_pem_public_key is None:
             raise ValueError("crypto_missing")
 
-        return _load_pem_public_key(PUBLIC_KEY_PEM.encode("utf-8"))
+        candidates: list[str] = []
+
+        # Only allow the env override in dev runs (non-frozen), so end users cannot bypass licensing.
+        if not getattr(sys, "frozen", False) and _DEV_PUBLIC_KEY_PEM:
+            candidates.append(_DEV_PUBLIC_KEY_PEM)
+
+        candidates.extend(list(EMBEDDED_PUBLIC_KEYS_PEM))
+
+        parsed = []
+        for pem in candidates:
+            pem = (pem or "").strip()
+            if not pem:
+                continue
+            try:
+                parsed.append(_load_pem_public_key(pem.encode("utf-8")))
+            except Exception as exc:
+                logger.warning(f"Failed to parse public key PEM: {exc}")
+
+        if not parsed:
+            raise ValueError("public_key_missing")
+
+        return parsed
 
     def verify_license_data(self, license_data: dict[str, Any], now: int | None = None) -> tuple[bool, str, dict[str, Any] | None]:
         now = now or int(time.time())
@@ -126,14 +162,25 @@ class LicenseManager:
 
         try:
             signature_bytes = self._b64decode(signature)
-            public_key = self._load_public_key()
-            public_key.verify(signature_bytes, self._canonical_json(payload))
+            verified = False
+            for public_key in self._load_public_keys():
+                try:
+                    public_key.verify(signature_bytes, self._canonical_json(payload))
+                    verified = True
+                    break
+                except Exception:
+                    continue
+            if not verified:
+                raise ValueError("signature_invalid")
         except ValueError as exc:
             return False, str(exc), payload
         except Exception:
             return False, "signature_invalid", payload
 
-        if payload.get("app_id") != APP_ID:
+        # Backward/forward compatible: accept app_id in a case-insensitive way.
+        # Historical generators used both "VoxCap" and "voxcap".
+        app_id = payload.get("app_id")
+        if not isinstance(app_id, str) or app_id.strip().lower() != APP_ID.lower():
             return False, "app_id_mismatch", payload
 
         if payload.get("device") != self.device_code:
@@ -151,7 +198,8 @@ class LicenseManager:
     def activate(self, license_blob: str) -> tuple[bool, str]:
         try:
             data = self._parse_license_blob(license_blob)
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"License activation parse failed: {exc}")
             return False, "invalid_format"
 
         if not data:
@@ -161,10 +209,17 @@ class LicenseManager:
         if not ok:
             self.reason = reason
             self.license_payload = payload
+            logger.warning(
+                "License activation failed: reason={}, payload_app_id={}, payload_device={}",
+                reason,
+                (payload or {}).get("app_id") if isinstance(payload, dict) else None,
+                (payload or {}).get("device") if isinstance(payload, dict) else None,
+            )
             return False, reason
 
         self.save_license(data)
         self.refresh_state()
+        logger.success("License activated successfully")
         return True, "ok"
 
     def refresh_state(self) -> None:

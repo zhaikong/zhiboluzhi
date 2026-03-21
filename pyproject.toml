@@ -24,6 +24,13 @@ dependencies = [
     "Pillow>=10.0.0",
     "deprecated>=1.2.14",
     "playwright>=1.49.0",
+    "funasr>=1.2.6",
+    "modelscope>=1.22.3",
+    "huggingface-hub>=0.30.0",
+    "torch>=2.2.0",
+    "torchaudio>=2.2.0",
+    "transformers>=4.40.0",
+    "openai-whisper>=20250625",
 ]
 
 [project.urls]
@@ -67,6 +74,13 @@ python-dotenv = "~1.1.0"
 cachetools = "~5.5.2"
 pystray = "~0.19.5"
 plyer = "~2.1.0"
+funasr = ">=1.2.6"
+modelscope = ">=1.22.3"
+huggingface-hub = ">=0.30.0"
+torch = ">=2.2.0"
+torchaudio = ">=2.2.0"
+transformers = ">=4.40.0"
+openai-whisper = ">=20250625"
 
 
 [tool.poetry.group.lint]

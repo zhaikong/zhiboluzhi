@@ -18,6 +18,7 @@ import os
 import sys
 import subprocess
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 import httpx
 
 from ...utils.app_paths import get_user_data_dir
@@ -158,6 +159,9 @@ class IntroManager:
     @classmethod
     async def close_shared_browser(cls):
         """关闭共享的 Playwright 浏览器实例"""
+        if cls._browser_lock is None:
+            cls._browser_lock = asyncio.Lock()
+
         async with cls._browser_lock:
             if cls._shared_browser is not None:
                 try:
@@ -228,41 +232,84 @@ class IntroManager:
         使用 Playwright 截取网页截图
         用于截取主播主页显示 IP 位置
         """
+        return await self.capture_page_screenshot_with_cookie(page_url, output_path, wait_time=wait_time)
+
+    @staticmethod
+    def _parse_cookie_header(cookie_header: str | None, page_url: str) -> list[dict]:
+        if not cookie_header:
+            return []
+
+        parsed = urlsplit(page_url)
+        cookie_url = f"{parsed.scheme or 'https'}://{parsed.netloc}"
+        cookies = []
+        for pair in cookie_header.split(";"):
+            pair = pair.strip()
+            if not pair or "=" not in pair:
+                continue
+            name, value = pair.split("=", 1)
+            name = name.strip()
+            value = value.strip()
+            if not name:
+                continue
+            cookies.append(
+                {
+                    "name": name,
+                    "value": value,
+                    "url": cookie_url,
+                }
+            )
+        return cookies
+
+    async def capture_page_screenshot_with_cookie(
+        self,
+        page_url: str,
+        output_path: str,
+        wait_time: int = 5000,
+        cookie_header: str | None = None,
+    ) -> bool:
         try:
-            from playwright.async_api import async_playwright
+            from playwright.async_api import Error as PlaywrightError
         except ImportError:
             logger.error("Playwright not installed")
             return False
 
         logger.info(f"Capturing screenshot: {page_url}")
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
         try:
-            async with async_playwright() as p:
-                browser = await p.chromium.launch(
-                    headless=True,
-                    args=[
-                        '--disable-blink-features=AutomationControlled',
-                        '--no-sandbox'
-                    ]
-                )
+            browser, _ = await self._get_shared_browser()
+            if browser is None:
+                logger.error("Failed to get shared Playwright browser")
+                return False
 
-                context = await browser.new_context(
-                    viewport={'width': 1920, 'height': 1080},
-                    user_agent='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36'
-                )
+            context = await browser.new_context(
+                viewport={"width": 1920, "height": 1080},
+                user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
+            )
+
+            try:
+                cookies = self._parse_cookie_header(cookie_header, page_url)
+                if cookies:
+                    await context.add_cookies(cookies)
+                    logger.info(f"Injected {len(cookies)} cookies for screenshot capture")
 
                 page = await context.new_page()
                 await page.goto(
                     page_url,
-                    wait_until='domcontentloaded',
+                    wait_until="domcontentloaded",
                     timeout=60000
                 )
                 await page.wait_for_timeout(wait_time)
                 await page.screenshot(path=output_path, full_page=False)
-                await browser.close()
+            finally:
+                await context.close()
 
             logger.info(f"Screenshot saved: {output_path}")
             return True
+        except PlaywrightError as e:
+            logger.error(f"Screenshot capture failed: {e}")
+            logger.warning("提示：请使用博主的完整主页URL（不要使用短链接）")
+            return False
         except Exception as e:
             logger.error(f"Screenshot capture failed: {e}")
             logger.warning("提示：请使用博主的完整主页URL（不要使用短链接）")
@@ -278,7 +325,8 @@ class IntroManager:
         frame_rate: str = "30/1",
         pix_fmt: str = "yuv420p",
         sample_rate: str = "44100",
-        channel_layout: str = "stereo"
+        channel_layout: str = "stereo",
+        output_format: str = "mp4"
     ) -> bool:
         """将截图转换为视频片段"""
         if not os.path.exists(screenshot_path):
@@ -291,6 +339,11 @@ class IntroManager:
         ffmpeg_exe = get_ffmpeg_exe()
 
         target_aspect = width / height
+
+        if output_format.lower() == "ts":
+            format_opts = ["-f", "mpegts"]
+        else:
+            format_opts = ["-video_track_timescale", "90000"]
 
         cmd = [
             ffmpeg_exe,
@@ -307,9 +360,9 @@ class IntroManager:
             "-preset", "ultrafast",
             "-c:a", "aac",
             "-t", str(duration),
-            "-video_track_timescale", "90000",
-            output_path
         ]
+        cmd.extend(format_opts)
+        cmd.append(output_path)
 
         try:
             process = await asyncio.create_subprocess_exec(
